@@ -169,8 +169,9 @@ checkRangeContinuation()
       return Name("/range").isPrefixOf(i.getName());
     });
   };
-  runIoUntil(consumer, [&] { return sentSync(producer) && sentSync(consumer); });
-  BOOST_REQUIRE(sentSync(producer) && sentSync(consumer));
+  // Either initial Sync Interest can suppress the other peer's first transmission.
+  runIoUntil(consumer, [&] { return sentSync(producer) || sentSync(consumer); });
+  BOOST_REQUIRE(sentSync(producer) || sentSync(consumer));
   for (SeqNo i = 0; i < COUNT; ++i)
     source.publish("/app/item", Buffer{1});
   // Prepare the final advertisement while Face is stopped, so the burst is one range.
