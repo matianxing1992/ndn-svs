@@ -126,7 +126,7 @@ def build(bld):
         bld.recurse('examples')
 
     # Install header files
-    headers = bld.path.ant_glob('ndn-svs/**/*.hpp')
+    headers = bld.path.ant_glob('ndn-svs/**/*.hpp', excl='ndn-svs/worker.hpp')
     bld.install_files('${INCLUDEDIR}', headers, relative_trick=True)
     bld.install_files('${INCLUDEDIR}/ndn-svs', 'config.hpp')
 

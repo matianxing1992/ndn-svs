@@ -16,6 +16,7 @@
 
 #include "core.hpp"
 #include "tlv.hpp"
+#include "worker.hpp"
 
 #include <ndn-cxx/encoding/buffer-stream.hpp>
 #include <ndn-cxx/lp/tags.hpp>
@@ -23,6 +24,7 @@
 #include <ndn-cxx/security/verification-helpers.hpp>
 
 #include <chrono>
+#include <utility>
 
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/post.hpp>
@@ -42,7 +44,21 @@ SVSyncCore::SVSyncCore(ndn::Face& face,
                        const SecurityOptions& securityOptions,
                        const NodeID& nid,
                        std::optional<BootstrapTime> bootstrapTime)
-  : m_face(face)
+  : SVSyncCore(face, syncPrefix, onUpdate, securityOptions, nid, bootstrapTime, nullptr)
+{
+}
+
+SVSyncCore::SVSyncCore(ndn::Face& face,
+                       const Name& syncPrefix,
+                       const UpdateCallback& onUpdate,
+                       const SecurityOptions& securityOptions,
+                       const NodeID& nid,
+                       std::optional<BootstrapTime> bootstrapTime,
+                       const std::shared_ptr<detail::Worker>& worker)
+  : m_worker(worker ? worker : std::make_shared<detail::Worker>(face.getIoContext()))
+  , m_ownsWorker(!worker)
+  , m_timerTicket(m_worker->reserve())
+  , m_face(face)
   , m_syncPrefix(Name(syncPrefix).appendVersion(3))
   , m_securityOptions(securityOptions)
   , m_id(nid)
@@ -51,7 +67,6 @@ SVSyncCore::SVSyncCore(ndn::Face& face,
   , m_maxSuppressionTime(200_ms)
   , m_periodicSyncTime(30_s)
   , m_periodicSyncJitter(0.1)
-  , m_rng(ndn::random::getRandomNumberEngine())
   , m_retxDist(m_periodicSyncTime.count() * (1.0 - m_periodicSyncJitter),
                m_periodicSyncTime.count() * (1.0 + m_periodicSyncJitter))
   , m_intrReplyDist(0, m_maxSuppressionTime.count())
@@ -90,6 +105,8 @@ SVSyncCore::SVSyncCore(ndn::Face& face,
 
 SVSyncCore::~SVSyncCore()
 {
+  if (m_ownsWorker)
+    m_worker->close();
   m_lifetime.reset();
 }
 
@@ -112,15 +129,23 @@ suppressionCurve(int constFactor, int value)
 void
 SVSyncCore::sendInitialInterest()
 {
-  if (m_retxEvent)
-    return;
-  // Wait for 100ms before sending the first sync interest
-  // This is necessary to give other things time to initialize
-  m_retxEvent = m_scheduler.schedule(100_ms, [this] { retxSyncInterest(true); });
+  m_worker->post([this] {
+    if (m_timerGeneration == 0)
+      armSyncTimer(100);
+  }, m_timerTicket);
 }
 
 void
 SVSyncCore::onSyncInterest(const Interest& interest)
+{
+  auto ticket = m_worker->reserve();
+  if (ticket) {
+    m_worker->post([this, interest, ticket] { decodeSyncInterest(interest, ticket); }, ticket);
+  }
+}
+
+void
+SVSyncCore::decodeSyncInterest(const Interest& interest, Ticket ticket)
 {
   Data data;
   try {
@@ -158,27 +183,37 @@ SVSyncCore::onSyncInterest(const Interest& interest)
     }
   }
   if (m_securityOptions.validator) {
-    auto validator = m_securityOptions.validator;
-    validator->validate(
-      data,
-      [this, lifetime = std::weak_ptr<int>(m_lifetime), incomingFace] (const Data& validated) {
-        if (!lifetime.expired())
-          onSyncInterestValidated(validated, incomingFace);
-      },
-      [] (const Data&, const auto&) {});
+    m_worker->onFace([this, worker = std::weak_ptr(m_worker),
+                      validator = m_securityOptions.validator,
+                      data = std::move(data), incomingFace, ticket] {
+      validator->validate(
+        data,
+        [this, worker, incomingFace, ticket] (const Data& validated) {
+          if (auto owner = worker.lock()) {
+            owner->post([this, received = ReceivedSync{validated, incomingFace, ticket}]() mutable {
+              onSyncInterestValidated(std::move(received));
+            }, ticket);
+          }
+        },
+        [ticket] (const Data&, const auto&) {});
+    }, ticket);
   }
   else {
-    onSyncInterestValidated(data, incomingFace);
+    onSyncInterestValidated({std::move(data), incomingFace, std::move(ticket)});
   }
 }
 
 void
-SVSyncCore::onSyncInterestValidated(const Data& data, uint64_t incomingFace)
+SVSyncCore::onSyncInterestValidated(ReceivedSync received)
 {
+  if (m_waitingForRecvExtra) {
+    m_validatedSync.push_back(std::move(received));
+    return;
+  }
   std::shared_ptr<VersionVector> vvOther;
   Block extra;
   try {
-    auto content = data.getContent();
+    auto content = received.data.getContent();
     content.parse();
     const auto& elements = content.elements();
     const bool hasStateVector = !elements.empty() && elements.front().type() == tlv::StateVector;
@@ -198,28 +233,45 @@ SVSyncCore::onSyncInterestValidated(const Data& data, uint64_t incomingFace)
 
   // Use piggyback mappings only after a configured validator has accepted the Data.
   if (extra.isValid() && m_recvExtraBlock && m_securityOptions.validator) {
-    const std::weak_ptr<int> lifetime = m_lifetime;
-    auto callback = m_recvExtraBlock;
-    try {
-      callback(extra, *vvOther);
-    }
-    catch (const std::exception&) {
-    }
-    if (lifetime.expired())
-      return;
+    m_waitingForRecvExtra = true;
+    auto ticket = received.ticket;
+    m_worker->onFace([this, worker = m_worker, callback = m_recvExtraBlock,
+                      extra, vvOther, incomingFace = received.incomingFace, ticket] {
+      try {
+        callback(extra, *vvOther);
+      }
+      catch (const std::exception&) {
+      }
+      worker->post([this, vvOther, incomingFace, ticket] {
+        m_waitingForRecvExtra = false;
+        applySync(*vvOther, incomingFace, ticket);
+        while (!m_waitingForRecvExtra && !m_validatedSync.empty()) {
+          auto next = std::move(m_validatedSync.front());
+          m_validatedSync.pop_front();
+          onSyncInterestValidated(std::move(next));
+        }
+      }, ticket);
+    }, ticket);
+    return;
   }
 
-  // Merge state vector
-  auto result = mergeStateVector(*vvOther);
+  applySync(*vvOther, received.incomingFace, std::move(received.ticket));
+}
+
+void
+SVSyncCore::applySync(const VersionVector& vvOther, uint64_t incomingFace, Ticket ticket)
+{
+  auto result = mergeStateVector(vvOther);
 
   // Update protocol state before calling the application callback, which may destroy the core.
-  if (!recordVector(*vvOther)) {
+  if (!recordVector(vvOther)) {
     if (!result.myVectorNew) {
       retxSyncInterest(false);
     }
     else if (!result.recentUpdatesOnly) {
-      enterSuppressionState(*vvOther);
-      int delay = suppressionCurve(m_maxSuppressionTime.count(), m_intrReplyDist(m_rng));
+      enterSuppressionState(vvOther);
+      int delay = suppressionCurve(m_maxSuppressionTime.count(),
+                                   m_intrReplyDist(ndn::random::getRandomNumberEngine()));
       retxSyncInterest(false, delay);
     }
   }
@@ -227,14 +279,19 @@ SVSyncCore::onSyncInterestValidated(const Data& data, uint64_t incomingFace)
   if (!result.missingInfo.empty()) {
     for (auto& e : result.missingInfo)
       e.incomingFace = incomingFace;
-    auto onUpdate = m_onUpdate;
-    onUpdate(result.missingInfo);
+    m_worker->onFace([onUpdate = m_onUpdate, info = std::move(result.missingInfo)] {
+      onUpdate(info);
+    }, std::move(ticket));
   }
 }
 
 void
 SVSyncCore::retxSyncInterest(bool send, int delay)
 {
+  if (!m_worker->isCurrent()) {
+    m_worker->call([this, send, delay] { retxSyncInterest(send, delay); });
+    return;
+  }
   if (send) {
     // Only send interest if in steady state or local vector has newer state
     // than recorded interests
@@ -244,31 +301,92 @@ SVSyncCore::retxSyncInterest(bool send, int delay)
   }
 
   if (delay < 0)
-    delay = m_retxDist(m_rng);
+    delay = m_retxDist(ndn::random::getRandomNumberEngine());
+  armSyncTimer(delay);
+}
 
-  m_retxEvent =
-    m_scheduler.schedule(time::milliseconds(delay), [this] { retxSyncInterest(true); });
+void
+SVSyncCore::armSyncTimer(int delay)
+{
+  std::lock_guard lock(m_facePlanMutex);
+  m_nextTimer.emplace(delay, ++m_timerGeneration);
+  flushFace();
+}
+
+void
+SVSyncCore::flushFace()
+{
+  // Caller holds m_facePlanMutex until the single flush has been posted.
+  if (std::exchange(m_faceFlushPending, true))
+    return;
+  m_worker->onFace([this] {
+    std::optional<Interest> interest;
+    std::optional<std::pair<int, uint64_t>> timer;
+    {
+      std::lock_guard lock(m_facePlanMutex);
+      interest = std::exchange(m_nextInterest, std::nullopt);
+      timer = std::exchange(m_nextTimer, std::nullopt);
+      m_faceFlushPending = false;
+    }
+    if (interest)
+      m_face.expressInterest(*interest, nullptr, nullptr, nullptr);
+    if (timer) {
+      const auto [delay, generation] = *timer;
+      m_retxEvent = m_scheduler.schedule(time::milliseconds(delay), [this, generation] {
+        m_worker->post([this, generation] {
+          if (generation == m_timerGeneration)
+            retxSyncInterest(true);
+        }, m_timerTicket);
+      });
+    }
+  });
 }
 
 void
 SVSyncCore::sendSyncInterest()
 {
-  VersionVector snapshot;
-  {
-    std::lock_guard<std::mutex> lock(m_vvMutex);
-    snapshot = m_vv;
+  const auto generation = ++m_sendGeneration;
+  if (m_waitingForGetExtra)
+    return;
+  auto snapshot = getStateSnapshot();
+  if (!m_getExtraBlock) {
+    encodeSyncInterest(std::move(snapshot), {});
+    return;
   }
+
+  m_waitingForGetExtra = true;
+  m_worker->onFace([this, worker = m_worker, snapshot = std::move(snapshot), generation,
+                    callback = m_getExtraBlock, ticket = m_timerTicket]() mutable {
+    Block extra;
+    std::exception_ptr error;
+    try {
+      extra = callback(snapshot);
+    }
+    catch (...) {
+      error = std::current_exception();
+    }
+    worker->post([this, snapshot = std::move(snapshot), generation, extra, error]() mutable {
+      m_waitingForGetExtra = false;
+      if (error)
+        std::rethrow_exception(error);
+      if (generation != m_sendGeneration)
+        sendSyncInterest();
+      else
+        encodeSyncInterest(std::move(snapshot), extra);
+    }, ticket);
+  });
+}
+
+void
+SVSyncCore::encodeSyncInterest(VersionVector snapshot, const Block& extra)
+{
   Data data(m_syncPrefix);
   Block content(ndn::tlv::Content);
   content.push_back(snapshot.encode());
-  Block extra;
-  if (m_getExtraBlock) {
-    extra = m_getExtraBlock(snapshot);
-    if (extra.isValid()) {
-      if (extra.type() != tlv::MappingData)
-        NDN_THROW(Error("extra block must be MappingData"));
-      content.push_back(extra);
-    }
+  if (extra.isValid()) {
+    if (extra.type() != tlv::MappingData)
+      NDN_THROW(Error("extra block must be MappingData"));
+    content.push_back(extra);
   }
   Interest interest(m_syncPrefix);
   interest.setInterestLifetime(1_s);
@@ -289,7 +407,9 @@ SVSyncCore::sendSyncInterest()
   if (interest.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
     NDN_THROW(std::length_error("state vector exceeds the packet size limit"));
 
-  m_face.expressInterest(interest, nullptr, nullptr, nullptr);
+  std::lock_guard lock(m_facePlanMutex);
+  m_nextInterest = std::move(interest);
+  flushFace();
 }
 
 SVSyncCore::MergeResult
@@ -345,6 +465,13 @@ SVSyncCore::reset(bool isOnInterest)
 {
 }
 
+VersionVector
+SVSyncCore::getStateSnapshot() const
+{
+  std::lock_guard lock(m_vvMutex);
+  return m_vv;
+}
+
 SeqNo
 SVSyncCore::getSeqNo(const NodeID& nid) const
 {
@@ -356,6 +483,10 @@ SVSyncCore::getSeqNo(const NodeID& nid) const
 void
 SVSyncCore::updateSeqNo(const SeqNo& seq, const NodeID& nid)
 {
+  if (!m_worker->isCurrent()) {
+    m_worker->call([this, seq, nid] { updateSeqNo(seq, nid); });
+    return;
+  }
   NodeID t_nid = (nid == EMPTY_NODE_ID) ? m_id : nid;
 
   {
@@ -369,15 +500,19 @@ SVSyncCore::updateSeqNo(const SeqNo& seq, const NodeID& nid)
     m_vv.set(t_nid, m_bootstrapTime, seq);
   }
 
-  if (m_face.getIoContext().get_executor().running_in_this_thread()) {
-    retxSyncInterest(true);
-  }
-  else {
-    boost::asio::post(m_face.getIoContext(), [this, lifetime = std::weak_ptr<int>(m_lifetime)] {
-      if (!lifetime.expired())
-        retxSyncInterest(true);
-    });
-  }
+  retxSyncInterest(true);
+}
+
+void
+SVSyncCore::setGetExtraBlockCallback(const GetExtraBlockCallback& callback)
+{
+  m_worker->call([this, callback] { m_getExtraBlock = callback; });
+}
+
+void
+SVSyncCore::setRecvExtraBlockCallback(const RecvExtraBlockCallback& callback)
+{
+  m_worker->call([this, callback] { m_recvExtraBlock = callback; });
 }
 
 std::set<NodeID>

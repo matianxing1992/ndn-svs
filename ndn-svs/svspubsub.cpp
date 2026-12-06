@@ -15,6 +15,7 @@
  */
 
 #include "svspubsub.hpp"
+#include "worker.hpp"
 
 #include <ndn-cxx/security/certificate-fetcher-offline.hpp>
 #include <ndn-cxx/util/segment-fetcher.hpp>
@@ -119,15 +120,17 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
   , m_onUpdate(std::move(updateCallback))
   , m_opts(options)
   , m_securityOptions(securityOptions)
+  , m_worker(std::make_shared<detail::Worker>(face.getIoContext()))
   , m_svsync(syncPrefix,
              nodePrefix,
              face,
              std::bind(&SVSPubSub::updateCallbackInternal, this, _1),
              securityOptions,
              options.dataStore,
-             options.bootstrapTime)
+             options.bootstrapTime,
+             m_worker)
   , m_scheduler(m_face.getIoContext())
-  , m_mappingProvider(syncPrefix, nodePrefix, face, securityOptions)
+  , m_mappingProvider(syncPrefix, nodePrefix, face, securityOptions, m_worker)
 {
   if (m_opts.useMappingPiggyback)
     m_svsync.getCore().setGetExtraBlockCallback(std::bind(&SVSPubSub::onGetExtraData, this, _1));
@@ -137,6 +140,7 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
 
 SVSPubSub::~SVSPubSub()
 {
+  m_worker->close();
   m_lifetime.reset();
   for (const auto& entry : m_segmentFetchers)
     entry.second->stop();

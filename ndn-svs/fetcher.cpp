@@ -15,6 +15,7 @@
  */
 
 #include "fetcher.hpp"
+#include "worker.hpp"
 #include "security-options.hpp"
 
 #include <algorithm>
@@ -22,10 +23,25 @@
 namespace ndn::svs {
 
 Fetcher::Fetcher(Face& face, const SecurityOptions& securityOptions)
-  : m_face(face)
+  : Fetcher(face, securityOptions, nullptr)
+{
+}
+
+Fetcher::Fetcher(Face& face, const SecurityOptions& securityOptions,
+                 const std::shared_ptr<detail::Worker>& worker)
+  : m_worker(worker ? worker : std::make_shared<detail::Worker>(face.getIoContext()))
+  , m_ownsWorker(!worker)
+  , m_face(face)
   , m_scheduler(face.getIoContext())
   , m_securityOptions(securityOptions)
 {
+}
+
+Fetcher::~Fetcher()
+{
+  if (m_ownsWorker)
+    m_worker->close();
+  m_lifetime.reset();
 }
 
 void

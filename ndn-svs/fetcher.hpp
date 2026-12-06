@@ -26,10 +26,15 @@
 
 namespace ndn::svs {
 
+namespace detail {
+class Worker;
+}
+
 class Fetcher
 {
 public:
   Fetcher(Face& face, const SecurityOptions& securityOptions);
+  ~Fetcher();
 
   void expressInterest(const ndn::Interest& interest,
                        const ndn::DataCallback& afterSatisfied,
@@ -39,6 +44,12 @@ public:
                        const ndn::security::DataValidationFailureCallback& afterValidationFailed = nullptr);
 
 private:
+  friend class MappingProvider;
+  friend class SVSyncBase;
+
+  Fetcher(Face& face, const SecurityOptions& securityOptions,
+          const std::shared_ptr<detail::Worker>& worker);
+
   struct QueuedInterest;
 
   void expressInterest(const QueuedInterest& qi);
@@ -52,6 +63,8 @@ private:
   void processQueue();
 
 private:
+  const std::shared_ptr<detail::Worker> m_worker;
+  const bool m_ownsWorker;
   Face& m_face;
   ndn::Scheduler m_scheduler;
   const SecurityOptions m_securityOptions;

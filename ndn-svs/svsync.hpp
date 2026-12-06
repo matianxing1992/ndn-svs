@@ -39,6 +39,18 @@ public:
          const SecurityOptions& securityOptions = SecurityOptions::DEFAULT,
          std::shared_ptr<DataStore> dataStore = DEFAULT_DATASTORE,
          std::optional<BootstrapTime> bootstrapTime = std::nullopt)
+    : SVSync(syncPrefix, nodePrefix, face, updateCallback, securityOptions,
+             std::move(dataStore), bootstrapTime, nullptr)
+  {
+  }
+
+private:
+  friend class SVSPubSub;
+
+  SVSync(const Name& syncPrefix, const Name& nodePrefix, ndn::Face& face,
+         const UpdateCallback& updateCallback, const SecurityOptions& securityOptions,
+         std::shared_ptr<DataStore> dataStore, std::optional<BootstrapTime> bootstrapTime,
+         const std::shared_ptr<detail::Worker>& worker)
     : SVSyncBase(syncPrefix,
                  Name(nodePrefix).append(syncPrefix),
                  nodePrefix,
@@ -46,10 +58,12 @@ public:
                  updateCallback,
                  securityOptions,
                  std::move(dataStore),
-                 bootstrapTime)
+                 bootstrapTime,
+                 worker)
   {
   }
 
+public:
   Name
   getDataName(const NodeID& nid, const BootstrapTime& bootstrapTime, const SeqNo& seqNo) override
   {

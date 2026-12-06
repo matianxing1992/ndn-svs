@@ -59,7 +59,7 @@ public:
                   ndn::Face& face,
                   const SecurityOptions& securityOptions);
 
-  virtual ~MappingProvider() = default;
+  virtual ~MappingProvider();
 
   /** @brief Register the mapping prefix for a local producer. */
   void addLocalNode(const NodeID& id);
@@ -121,12 +121,20 @@ NDN_SVS_PUBLIC_WITH_TESTS_ELSE_PRIVATE:
   void onMappingQuery(const Interest& interest);
 
 private:
+  friend class SVSPubSub;
+
+  MappingProvider(const Name& syncPrefix, const NodeID& id, ndn::Face& face,
+                  const SecurityOptions& securityOptions,
+                  const std::shared_ptr<detail::Worker>& worker);
+
   /** @brief Build and sign a one-entry mapping response, then check its encoded size. */
   void validateMappingSize(const NodeID& id,
                            BootstrapTime bootstrapTime,
                            SeqNo seq,
                            const MappingEntryPair& entry);
 
+  const std::shared_ptr<detail::Worker> m_worker;
+  const bool m_ownsWorker;
   const Name m_syncPrefix;
   Face& m_face;
   Fetcher m_fetcher;

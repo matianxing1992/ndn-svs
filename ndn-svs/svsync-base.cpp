@@ -15,6 +15,7 @@
  */
 
 #include "svsync-base.hpp"
+#include "worker.hpp"
 #include "store-memory.hpp"
 
 #include <ndn-cxx/security/signing-helpers.hpp>
@@ -35,15 +36,27 @@ SVSyncBase::SVSyncBase(const Name& syncPrefix,
                        const SecurityOptions& securityOptions,
                        std::shared_ptr<DataStore> dataStore,
                        std::optional<BootstrapTime> bootstrapTime)
+  : SVSyncBase(syncPrefix, dataPrefix, id, face, updateCallback, securityOptions,
+               std::move(dataStore), bootstrapTime, nullptr)
+{
+}
+
+SVSyncBase::SVSyncBase(const Name& syncPrefix, const Name& dataPrefix, const NodeID& id,
+                       ndn::Face& face, const UpdateCallback& updateCallback,
+                       const SecurityOptions& securityOptions, std::shared_ptr<DataStore> dataStore,
+                       std::optional<BootstrapTime> bootstrapTime,
+                       const std::shared_ptr<detail::Worker>& worker)
   : m_syncPrefix(syncPrefix)
   , m_dataPrefix(dataPrefix)
   , m_securityOptions(securityOptions)
   , m_id(id)
+  , m_worker(worker ? worker : std::make_shared<detail::Worker>(face.getIoContext()))
+  , m_ownsWorker(!worker)
   , m_face(face)
-  , m_fetcher(face, securityOptions)
+  , m_fetcher(face, securityOptions, m_worker)
   , m_onUpdate(updateCallback)
   , m_dataStore(std::move(dataStore))
-  , m_core(m_face, m_syncPrefix, m_onUpdate, securityOptions, m_id, bootstrapTime)
+  , m_core(m_face, m_syncPrefix, m_onUpdate, securityOptions, m_id, bootstrapTime, m_worker)
 {
   // Register new data store
   if (m_dataStore == DEFAULT_DATASTORE)
@@ -64,6 +77,13 @@ SVSyncBase::SVSyncBase(const Name& syncPrefix,
     },
     [] (auto&&...) {});
   m_registeredDataPrefix = *registration;
+}
+
+SVSyncBase::~SVSyncBase()
+{
+  if (m_ownsWorker)
+    m_worker->close();
+  m_lifetime.reset();
 }
 
 SeqNo

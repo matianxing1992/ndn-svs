@@ -27,9 +27,12 @@
 #include <ndn-cxx/util/dummy-client-face.hpp>
 
 #include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
 
 #include <algorithm>
 #include <array>
+#include <future>
+#include <thread>
 
 namespace ndn::tests {
 
@@ -91,6 +94,27 @@ public:
     else
       success(data);
   }
+};
+
+class ObservedSigner final : public BaseSigner
+{
+public:
+  ObservedSigner(std::shared_ptr<BaseSigner> signer, std::function<void()> onSign)
+    : m_signer(std::move(signer))
+    , m_onSign(std::move(onSign))
+  {
+  }
+
+  void
+  sign(Data& data) const override
+  {
+    m_onSign();
+    m_signer->sign(data);
+  }
+
+private:
+  const std::shared_ptr<BaseSigner> m_signer;
+  const std::function<void()> m_onSign;
 };
 
 BOOST_AUTO_TEST_SUITE(TestCore)
@@ -199,6 +223,51 @@ BOOST_AUTO_TEST_CASE(SyncInterestContainsDataSignedByConfiguredIdentity)
   BOOST_CHECK(security::verifySignature(data, identity.getDefaultKey()));
 }
 
+BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
+{
+  DummyClientFace face;
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  std::promise<std::thread::id> aEntered;
+  std::promise<std::thread::id> bEntered;
+  auto aThread = aEntered.get_future();
+  auto bThread = bEntered.get_future();
+  auto optsA = SecurityOptions::DEFAULT;
+  auto optsB = SecurityOptions::DEFAULT;
+  optsA.dataSigner = std::make_shared<ObservedSigner>(optsA.dataSigner, [&] {
+    aEntered.set_value(std::this_thread::get_id());
+    gate.wait_for(5s);
+  });
+  optsB.dataSigner = std::make_shared<ObservedSigner>(optsB.dataSigner, [&] {
+    bEntered.set_value(std::this_thread::get_id());
+  });
+
+  SVSyncCore a(face, "/worker-a", [] (const auto&) {}, optsA, "/a");
+  SVSyncCore b(face, "/worker-b", [] (const auto&) {}, optsB, "/b");
+  auto callA = std::async(std::launch::async, [&] { a.updateSeqNo(1); });
+  const bool aIsBlocked = aThread.wait_for(2s) == std::future_status::ready;
+  auto callB = std::async(std::launch::async, [&] { b.updateSeqNo(1); });
+  const bool bFinished = callB.wait_for(2s) == std::future_status::ready;
+
+  bool heartbeat = false;
+  boost::asio::post(face.getIoContext(), [&] { heartbeat = true; });
+  face.getIoContext().poll();
+  const bool aStillBlocked = callA.wait_for(0s) == std::future_status::timeout;
+  release.set_value();
+  callA.get();
+  callB.get();
+
+  BOOST_CHECK(aIsBlocked);
+  BOOST_CHECK(bFinished);
+  BOOST_CHECK(heartbeat);
+  BOOST_CHECK(aStillBlocked);
+  const auto idA = aThread.get();
+  const auto idB = bThread.get();
+  BOOST_CHECK(idA != idB);
+  BOOST_CHECK(idA != std::this_thread::get_id());
+  BOOST_CHECK(idB != std::this_thread::get_id());
+}
+
 BOOST_AUTO_TEST_CASE(PublicationNameIncludesSessionAndTypedSequence)
 {
   DummyClientFace face;
@@ -274,13 +343,13 @@ BOOST_AUTO_TEST_CASE(ThreeNodesRecoverLostSyncUpdateAndRebootstrap)
   io.restart();
   drop = true;
   cores[0]->updateSeqNo(11);
-  runIoUntil(*faces[1], [&] { return cores[1]->getState().get("/a", 100) == 11; });
-  BOOST_CHECK_EQUAL(cores[1]->getState().get("/a", 100), 11);
-  BOOST_CHECK_EQUAL(cores[2]->getState().get("/a", 100), 10);
+  runIoUntil(*faces[1], [&] { return cores[1]->getStateSnapshot().get("/a", 100) == 11; });
+  BOOST_CHECK_EQUAL(cores[1]->getStateSnapshot().get("/a", 100), 11);
+  BOOST_CHECK_EQUAL(cores[2]->getStateSnapshot().get("/a", 100), 10);
   cores[0]->retxSyncInterest(false, 50);
   drop = false;
-  runIoUntil(*faces[2], [&] { return cores[2]->getState().get("/a", 100) == 11; });
-  BOOST_CHECK_EQUAL(cores[2]->getState().get("/a", 100), 11);
+  runIoUntil(*faces[2], [&] { return cores[2]->getStateSnapshot().get("/a", 100) == 11; });
+  BOOST_CHECK_EQUAL(cores[2]->getStateSnapshot().get("/a", 100), 11);
   cores[0].reset();
   cores[0] = std::make_unique<SVSyncCore>(
     *faces[0], "/group", [] (const auto&) {}, SecurityOptions::DEFAULT, "/a", 101);
@@ -289,12 +358,12 @@ BOOST_AUTO_TEST_CASE(ThreeNodesRecoverLostSyncUpdateAndRebootstrap)
   cores[0]->updateSeqNo(1);
   runIoUntil(*faces[0], [&] {
     return std::all_of(cores.begin(), cores.end(), [] (const auto& core) {
-      return core->getState().get("/a", 100) == 11 && core->getState().get("/a", 101) == 1;
+      return core->getStateSnapshot().get("/a", 100) == 11 && core->getStateSnapshot().get("/a", 101) == 1;
     });
   });
   for (const auto& core : cores) {
-    BOOST_CHECK_EQUAL(core->getState().get("/a", 100), 11);
-    BOOST_CHECK_EQUAL(core->getState().get("/a", 101), 1);
+    BOOST_CHECK_EQUAL(core->getStateSnapshot().get("/a", 100), 11);
+    BOOST_CHECK_EQUAL(core->getStateSnapshot().get("/a", 101), 1);
   }
   for (const auto& face : faces)
     BOOST_CHECK(std::none_of(face->sentData.begin(), face->sentData.end(), [] (const Data& data) {

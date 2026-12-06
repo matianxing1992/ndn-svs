@@ -294,6 +294,7 @@ private:
   const UpdateCallback m_onUpdate;
   const SVSPubSubOptions m_opts;
   const SecurityOptions m_securityOptions;
+  const std::shared_ptr<detail::Worker> m_worker;
   SVSync m_svsync;
   ndn::Scheduler m_scheduler;
 

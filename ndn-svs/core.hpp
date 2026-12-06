@@ -24,11 +24,16 @@
 #include <ndn-cxx/util/random.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
 
+#include <deque>
 #include <mutex>
 #include <optional>
 #include <set>
 
 namespace ndn::svs {
+
+namespace detail {
+class Worker;
+}
 
 class MissingDataInfo
 {
@@ -147,20 +152,14 @@ public:
    * The callback may read state but must not publish or destroy this core.
    * It must return one MappingData block or an invalid Block to omit the extension.
    */
-  void setGetExtraBlockCallback(const GetExtraBlockCallback& callback)
-  {
-    m_getExtraBlock = callback;
-  }
+  void setGetExtraBlockCallback(const GetExtraBlockCallback& callback);
 
   /**
    * @brief Callback on receiving MappingData in State Vector Data.
    * Called after configured validation succeeds, before merging the state vector.
    * Not called when no validator is configured.
    */
-  void setRecvExtraBlockCallback(const RecvExtraBlockCallback& callback)
-  {
-    m_recvExtraBlock = callback;
-  }
+  void setRecvExtraBlockCallback(const RecvExtraBlockCallback& callback);
 
   /// @brief Get current version vector
   VersionVector& getState()
@@ -176,8 +175,8 @@ public:
   }
 
   NDN_SVS_PUBLIC_WITH_TESTS_ELSE_PRIVATE : void onSyncInterest(const Interest& interest);
+  VersionVector getStateSnapshot() const;
 
-  void onSyncInterestValidated(const Data& data, uint64_t incomingFace);
 
   /**
    * @brief Schedule the first interest if no notification is pending
@@ -248,6 +247,33 @@ public:
   static inline const NodeID EMPTY_NODE_ID;
 
 private:
+  friend class SVSyncBase;
+  friend class SVSPubSub;
+
+  SVSyncCore(ndn::Face& face, const Name& syncPrefix, const UpdateCallback& onUpdate,
+             const SecurityOptions& securityOptions, const NodeID& nid,
+             std::optional<BootstrapTime> bootstrapTime,
+             const std::shared_ptr<detail::Worker>& worker);
+
+  using Ticket = std::shared_ptr<const void>;
+
+  struct ReceivedSync
+  {
+    Data data;
+    uint64_t incomingFace;
+    Ticket ticket;
+  };
+
+  void decodeSyncInterest(const Interest& interest, Ticket ticket);
+  void onSyncInterestValidated(ReceivedSync received);
+  void applySync(const VersionVector& vv, uint64_t incomingFace, Ticket ticket);
+  void encodeSyncInterest(VersionVector snapshot, const Block& extra);
+  void armSyncTimer(int delay);
+  void flushFace();
+
+  const std::shared_ptr<detail::Worker> m_worker;
+  const bool m_ownsWorker;
+  const Ticket m_timerTicket;
   // Communication
   ndn::Face& m_face;
   const Name m_syncPrefix;
@@ -267,6 +293,17 @@ private:
   // Extra block
   GetExtraBlockCallback m_getExtraBlock;
   RecvExtraBlockCallback m_recvExtraBlock;
+  bool m_waitingForRecvExtra = false;
+  bool m_waitingForGetExtra = false;
+  std::deque<ReceivedSync> m_validatedSync;
+  uint64_t m_sendGeneration = 0;
+  uint64_t m_timerGeneration = 0;
+
+  // Coalesce transport actions if the Face loop has not processed them yet.
+  std::mutex m_facePlanMutex;
+  std::optional<Interest> m_nextInterest;
+  std::optional<std::pair<int, uint64_t>> m_nextTimer;
+  bool m_faceFlushPending = false;
 
   // Max suppression time; this value is roughly
   // positively correlated to the network diameter
@@ -278,8 +315,6 @@ private:
   // Positively correlated to network diameter.
   double m_periodicSyncJitter;
 
-  // Random Engine
-  ndn::random::RandomNumberEngine& m_rng;
   // Milliseconds between sending two sync interests
   std::uniform_int_distribution<> m_retxDist;
   // Milliseconds to send sync interest reply after

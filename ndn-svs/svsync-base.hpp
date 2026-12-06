@@ -59,7 +59,7 @@ public:
              std::shared_ptr<DataStore> dataStore = DEFAULT_DATASTORE,
              std::optional<BootstrapTime> bootstrapTime = std::nullopt);
 
-  virtual ~SVSyncBase() = default;
+  virtual ~SVSyncBase();
 
   /**
    * @brief Publish a data packet in the session and trigger synchronization
@@ -187,6 +187,13 @@ public:
 
 private:
   friend class SVSPubSub;
+  friend class SVSync;
+
+  SVSyncBase(const Name& syncPrefix, const Name& dataPrefix, const NodeID& id,
+             ndn::Face& face, const UpdateCallback& updateCallback,
+             const SecurityOptions& securityOptions, std::shared_ptr<DataStore> dataStore,
+             std::optional<BootstrapTime> bootstrapTime,
+             const std::shared_ptr<detail::Worker>& worker);
 
   void registerDataPrefix(const NodeID& nid);
 
@@ -229,6 +236,8 @@ protected:
 
 private:
   friend class SVSPubSub;
+  const std::shared_ptr<detail::Worker> m_worker;
+  const bool m_ownsWorker;
   Face& m_face;
   ndn::ScopedRegisteredPrefixHandle m_registeredDataPrefix;
   std::map<NodeID, ndn::ScopedRegisteredPrefixHandle> m_registeredAliases;
