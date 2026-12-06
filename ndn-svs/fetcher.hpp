@@ -23,6 +23,7 @@
 #include <ndn-cxx/util/scheduler.hpp>
 
 #include <queue>
+#include <set>
 
 namespace ndn::svs {
 
@@ -46,21 +47,26 @@ public:
 private:
   friend class MappingProvider;
   friend class SVSyncBase;
+  friend class SVSPubSub;
 
   Fetcher(Face& face, const SecurityOptions& securityOptions,
           const std::shared_ptr<detail::Worker>& worker);
 
+  using Ticket = std::shared_ptr<const void>;
   struct QueuedInterest;
+  using Attempt = std::shared_ptr<const QueuedInterest>;
 
-  void expressInterest(const QueuedInterest& qi);
-
-  void onData(const Interest& interest, const Data& data, const QueuedInterest& qi);
-
-  void onNack(const ndn::Interest& interest, const ndn::lp::Nack& nack, const QueuedInterest& qi);
-
-  void onTimeout(const Interest& interest, const QueuedInterest& qi);
-
+  void submit(const Interest& interest, const DataCallback& afterSatisfied,
+              const NackCallback& afterNacked, const TimeoutCallback& afterTimeout,
+              int nRetries, const ndn::security::DataValidationFailureCallback& afterValidationFailed,
+              bool onWorker, Ticket ticket = {});
+  void push(QueuedInterest request);
   void processQueue();
+  void expressOnFace(const Attempt& attempt);
+  void validateOnFace(const Attempt& attempt, const Interest& interest, const Data& data);
+  void retry(QueuedInterest request);
+  bool retirePending(uint64_t id);
+  void dispatch(const Attempt& attempt, std::function<void()> callback);
 
 private:
   const std::shared_ptr<detail::Worker> m_worker;
@@ -70,15 +76,8 @@ private:
   const SecurityOptions m_securityOptions;
 
   uint64_t m_interestIdCounter = 0;
-  uint16_t m_windowSize = 10;
+  static constexpr size_t WINDOW_SIZE = 10;
 
-  // Keep a scoped map of all pending interests.
-  // This ensures all interests are cancelled when
-  // the fetcher is destroyed.
-  // The size of this map represents the current window in progress.
-  std::map<uint64_t, ScopedPendingInterestHandle> m_pendingInterests;
-
-  // An Interest and its callbacks
   struct QueuedInterest
   {
     uint64_t id;
@@ -89,10 +88,18 @@ private:
     int nRetries;
     int nRetriesOnValidationFail;
     ndn::security::DataValidationFailureCallback afterValidationFailed;
+    bool onWorker;
+    Ticket ticket;
   };
 
-  // Interests yet to be sent
-  std::queue<QueuedInterest> m_interestQueue;
+  // Worker-owned attempts and window accounting.
+  std::queue<Attempt> m_interestQueue;
+  std::set<uint64_t> m_pendingAttempts;
+  std::set<uint64_t> m_validatingAttempts;
+
+  // Face owns transport handles and retry timers.
+  std::map<uint64_t, ScopedPendingInterestHandle> m_pendingInterests;
+  std::map<uint64_t, scheduler::ScopedEventId> m_retryEvents;
   std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
 };
 

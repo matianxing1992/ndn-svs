@@ -117,6 +117,96 @@ private:
   const std::function<void(const Data&)> m_onSign;
 };
 
+static void
+checkRangeContinuation()
+{
+  constexpr SeqNo COUNT = 27;
+  boost::asio::io_context io;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  DummyClientFace producer(io, faceOptions), consumer(io, faceOptions);
+  producer.linkTo(consumer);
+
+  SVSPubSubOptions options;
+  options.bootstrapTime = 100;
+  SVSPubSub source("/range", "/node", producer, [] (const auto&) {}, options);
+  auto validator = std::make_shared<PublicationValidator>();
+  auto security = SecurityOptions::DEFAULT;
+  security.encapsulatedDataValidator = validator;
+  std::unique_ptr<SVSPubSub> target;
+  uint32_t revoked = 0;
+  size_t revokedDeliveries = 0;
+  size_t failures = 0;
+  size_t updates = 0;
+  bool destroyed = false;
+  std::vector<SeqNo> delivered;
+  options.bootstrapTime = 200;
+  options.mappingFilter = [&] (const Name&, const auto&) {
+    if (revoked != 0)
+      target->unsubscribe(std::exchange(revoked, 0));
+    return true;
+  };
+  options.onFetchError = [&] (const Name&) { ++failures; };
+  target = std::make_unique<SVSPubSub>("/range", "/reader", consumer,
+    [&] (const auto& info) {
+      updates += std::count_if(info.begin(), info.end(), [] (const auto& range) {
+        return range.low == 1 && range.high == COUNT;
+      });
+    }, options, security);
+  revoked = target->subscribe("/app", [&] (const auto&) { ++revokedDeliveries; });
+  target->subscribe("/app", [&] (const auto& data) {
+    if (data.seqNo == COUNT + 2) {
+      target.reset();
+      destroyed = true;
+    }
+    else {
+      delivered.push_back(data.seqNo);
+    }
+  });
+
+  auto sentSync = [] (const auto& face) {
+    return std::any_of(face.sentInterests.begin(), face.sentInterests.end(), [] (const auto& i) {
+      return Name("/range").isPrefixOf(i.getName());
+    });
+  };
+  runIoUntil(consumer, [&] { return sentSync(producer) && sentSync(consumer); });
+  BOOST_REQUIRE(sentSync(producer) && sentSync(consumer));
+  for (SeqNo i = 0; i < COUNT; ++i)
+    source.publish("/app/item", Buffer{1});
+  // Prepare the final advertisement while Face is stopped, so the burst is one range.
+  source.getSVSync().getCore().retxSyncInterest(true);
+  runIoUntil(consumer, [&] { return delivered.size() >= COUNT || failures != 0; });
+  BOOST_REQUIRE_EQUAL(delivered.size(), COUNT);
+  std::sort(delivered.begin(), delivered.end());
+  for (SeqNo i = 0; i < COUNT; ++i)
+    BOOST_CHECK_EQUAL(delivered[i], i + 1);
+  BOOST_CHECK_EQUAL(revokedDeliveries, 0);
+  BOOST_CHECK_EQUAL(updates, 1);
+  BOOST_CHECK_EQUAL(failures, 0);
+
+  validator->defer = true;
+  source.publish("/app/item", Buffer{2});
+  runIoUntil(consumer, [&] { return !validator->pending.empty(); });
+  BOOST_REQUIRE_EQUAL(validator->pending.size(), 1);
+  source.publish("/app/item", Buffer{3});
+  runIoUntil(consumer, [&] { return validator->pending.size() == 2; });
+  BOOST_REQUIRE_EQUAL(validator->pending.size(), 2);
+  auto destroyOnDelivery = std::move(validator->pending.back());
+  validator->pending.pop_back();
+  destroyOnDelivery();
+  runIoUntil(consumer, [&] { return destroyed; });
+  BOOST_REQUIRE(destroyed);
+  for (const auto& completion : validator->pending)
+    completion();
+  validator->pending.clear();
+  bool faceContinued = false;
+  boost::asio::post(io, [&] { faceContinued = true; });
+  runIoUntil(consumer, [&] { return faceContinued; });
+  BOOST_CHECK(faceContinued);
+  BOOST_CHECK_EQUAL(delivered.size(), COUNT);
+  BOOST_CHECK_EQUAL(failures, 0);
+}
+
 BOOST_AUTO_TEST_SUITE(TestCore)
 
 BOOST_FIXTURE_TEST_CASE(MergeStateVector, CoreFixture)
@@ -304,6 +394,7 @@ BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
   BOOST_CHECK(idA != idB);
   BOOST_CHECK(idA != std::this_thread::get_id());
   BOOST_CHECK(idB != std::this_thread::get_id());
+  checkRangeContinuation();
 }
 
 BOOST_AUTO_TEST_CASE(PublicationNameIncludesSessionAndTypedSequence)

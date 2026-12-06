@@ -129,6 +129,9 @@ private:
 
   void addLocalNode(const NodeID& id, const std::shared_ptr<const void>& ticket);
   void replyToMappingQuery(const Interest& interest, const std::shared_ptr<const void>& ticket);
+  void fetchMappings(const MissingDataInfo& info, const MappingListCallback& onValidated,
+                     const TimeoutCallback& onTimeout, int nRetries, bool onWorker,
+                     const std::shared_ptr<const void>& ticket);
 
   /** @brief Build and sign a one-entry mapping response, then check its encoded size. */
   void validateMappingSize(const NodeID& id,

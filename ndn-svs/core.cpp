@@ -270,6 +270,9 @@ SVSyncCore::onSyncInterestValidated(ReceivedSync received)
 void
 SVSyncCore::applySync(const VersionVector& vvOther, uint64_t incomingFace, Ticket ticket)
 {
+  if (m_admitUpdate && !m_admitUpdate())
+    return;
+
   auto result = mergeStateVector(vvOther);
 
   // Update protocol state before calling the application callback, which may destroy the core.
@@ -288,9 +291,14 @@ SVSyncCore::applySync(const VersionVector& vvOther, uint64_t incomingFace, Ticke
   if (!result.missingInfo.empty()) {
     for (auto& e : result.missingInfo)
       e.incomingFace = incomingFace;
-    m_worker->onFace([onUpdate = m_onUpdate, info = std::move(result.missingInfo)] {
-      onUpdate(info);
-    }, std::move(ticket));
+    if (m_onWorkerUpdate) {
+      m_onWorkerUpdate(std::move(result.missingInfo), std::move(ticket));
+    }
+    else {
+      m_worker->onFace([onUpdate = m_onUpdate, info = std::move(result.missingInfo)] {
+        onUpdate(info);
+      }, std::move(ticket));
+    }
   }
 }
 

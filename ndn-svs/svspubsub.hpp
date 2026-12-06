@@ -28,6 +28,8 @@
 #include <ndn-cxx/util/scheduler.hpp>
 #include <ndn-cxx/util/segment-fetcher.hpp>
 
+#include <atomic>
+#include <deque>
 #include <exception>
 #include <set>
 #include <tuple>
@@ -248,6 +250,7 @@ private:
     bool isPacketSubscription;
     bool prefetch;
     std::shared_ptr<Regex> regex;
+    std::shared_ptr<std::atomic_bool> active = std::make_shared<std::atomic_bool>(true);
 
     bool
     matches(const Name& name) const
@@ -257,15 +260,44 @@ private:
   };
 
   using PublicationKey = std::tuple<Name, BootstrapTime, SeqNo>;
+  using Ticket = std::shared_ptr<const void>;
+
+  struct PendingUpdate
+  {
+    PendingUpdate(std::vector<MissingDataInfo> info, Ticket work)
+      : ranges(std::move(info))
+      , ticket(std::move(work))
+    {
+    }
+
+    std::vector<MissingDataInfo> ranges;
+    Ticket ticket;
+    size_t index = 0;
+    SeqNo next = 0;
+    size_t pendingMappings = 0;
+    std::set<SeqNo> missingMappings;
+    bool waitingForFilter = false;
+    std::optional<std::pair<MappingEntryPair, bool>> filterResult;
+    bool notified = false;
+  };
+
+  struct Fetch
+  {
+    std::vector<Subscription> subscriptions;
+    Ticket ticket;
+    uint64_t generation = 0;
+    std::set<std::pair<uint32_t, uint64_t>> delivered;
+    bool hasFaceWork = false;
+  };
 
   std::vector<Subscription> getSubscriptions(const PublicationKey& publication, const Name& name);
-
-  void onSyncData(const Data& syncData,
-                  const PublicationKey& publication,
-                  int retries,
-                  int validationRetries);
-
-  void updateCallbackInternal(const std::vector<MissingDataInfo>& info);
+  void updateCallbackInternal(std::vector<MissingDataInfo> info, Ticket ticket);
+  void drainUpdates();
+  void scheduleUpdates();
+  PendingUpdate* findUpdate(const Ticket& ticket);
+  bool processNext(PendingUpdate& update);
+  void queryMappings(PendingUpdate& update, const MissingDataInfo& range);
+  bool filterMapping(PendingUpdate& update, const MappingEntryPair& mapping);
 
   Block onGetExtraData(const VersionVector& vv);
 
@@ -289,19 +321,25 @@ private:
                          const std::shared_ptr<const Data>& unsolicited,
                          const std::shared_ptr<const void>& ticket);
 
-  /**
-   * @brief Get and process mapping from store.
-   * @returns true if new publications were queued for fetch
-   * @throws std::exception error if mapping is not found
-   */
-  bool processMapping(const NodeID& nodeId, BootstrapTime bootstrapTime, SeqNo seqNo);
-
-  void fetchAll();
-
   void fetchPublication(const PublicationKey& publication, int retries, int validationRetries);
-
+  void onSyncData(const Data& data, const PublicationKey& publication,
+                  uint64_t generation, int retries, int validationRetries);
+  void startSegments(const PublicationKey& publication, uint64_t generation,
+                     const Data& firstData, const Name& innerName,
+                     int retries, int validationRetries, const Ticket& ticket);
+  void onSegment(const PublicationKey& publication, uint64_t generation, const Data& outer,
+                 const Ticket& ticket);
+  void onSegmentsComplete(const PublicationKey& publication, uint64_t generation,
+                          const ConstBufferPtr& bytes);
+  bool isCurrent(const PublicationKey& publication, uint64_t generation) const;
+  void deliver(const PublicationKey& publication, Name name, Buffer value,
+               std::optional<Data> packet, std::vector<Subscription> subscriptions,
+               const Ticket& ticket);
+  void retryLater(const PublicationKey& publication, const Ticket& ticket,
+                  std::function<void()> retry);
+  void stopSegments(const PublicationKey& publication, const Ticket& ticket);
+  void reportFetchError(const Name& name, const Ticket& ticket);
   void cleanUpFetch(const PublicationKey& publication);
-
   void failFetch(const PublicationKey& publication);
 
 public:
@@ -321,6 +359,7 @@ private:
   ndn::Scheduler m_scheduler;
 
   std::map<PublicationKey, std::shared_ptr<ndn::SegmentFetcher>> m_segmentFetchers;
+  std::map<PublicationKey, scheduler::ScopedEventId> m_fetchRetryEvents;
   std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
 
   // Provider for mapping interests
@@ -333,10 +372,10 @@ private:
   std::vector<Subscription> m_producerSubscriptions;
   std::vector<Subscription> m_prefixSubscriptions;
 
-  // Queue of publications to fetch
-  std::map<PublicationKey, std::vector<Subscription>> m_fetchMap;
-  // Active fetches and packet segments already delivered to each subscription.
-  std::map<PublicationKey, std::set<std::pair<uint32_t, uint64_t>>> m_fetchingMap;
+  std::deque<PendingUpdate> m_updates;
+  bool m_updateScheduled = false;
+  uint64_t m_fetchGeneration = 0;
+  std::map<PublicationKey, Fetch> m_fetches;
 };
 
 } // namespace ndn::svs

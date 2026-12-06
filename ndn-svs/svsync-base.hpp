@@ -212,8 +212,14 @@ private:
                                                 size_t maxPacketSize = ndn::MAX_NDN_PACKET_SIZE);
 
   void onDataInterest(const Interest& interest);
+  void fetchData(const NodeID& nid, BootstrapTime bootstrapTime, SeqNo seqNo,
+                 const DataValidatedCallback& onValidated,
+                 const DataValidationErrorCallback& onValidationFailed,
+                 const TimeoutCallback& onTimeout, int nRetries,
+                 const std::shared_ptr<const void>& ticket);
 
-  void onDataValidated(const Data& data, const DataValidatedCallback& dataCallback);
+  void onDataValidated(const Data& data, const DataValidatedCallback& dataCallback,
+                       const std::shared_ptr<const void>& ticket);
 
   void onDataValidationFailed(const Data& data, const ValidationError& error);
 

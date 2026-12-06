@@ -236,28 +236,46 @@ SVSyncBase::fetchData(const NodeID& nid,
                       const TimeoutCallback& onTimeout,
                       int nRetries)
 {
+  fetchData(nid, bootstrapTime, seqNo, onValidated, onValidationFailed, onTimeout,
+            nRetries, m_worker->require());
+}
+
+void
+SVSyncBase::fetchData(const NodeID& nid, BootstrapTime bootstrapTime, SeqNo seqNo,
+                     const DataValidatedCallback& onValidated,
+                     const DataValidationErrorCallback& onValidationFailed,
+                     const TimeoutCallback& onTimeout, int nRetries,
+                     const std::shared_ptr<const void>& ticket)
+{
   Name interestName = getDataName(nid, bootstrapTime, seqNo);
   Interest interest(interestName);
   interest.setCanBePrefix(true);
   interest.setInterestLifetime(2_s);
 
-  m_fetcher.expressInterest(interest,
-                            std::bind(&SVSyncBase::onDataValidated, this, _2, onValidated),
-                            std::bind(onTimeout, _1), // Nack
-                            onTimeout,
-                            nRetries,
-                            onValidationFailed);
+  m_fetcher.submit(interest,
+                   [this, onValidated, ticket] (const Interest&, const Data& data) {
+                     onDataValidated(data, onValidated, ticket);
+                   },
+                   std::bind(onTimeout, _1), // Nack
+                   onTimeout, nRetries, onValidationFailed,
+                   m_worker->isCurrent() && !m_ownsWorker, ticket);
 }
 
 void
-SVSyncBase::onDataValidated(const Data& data, const DataValidatedCallback& dataCallback)
+SVSyncBase::onDataValidated(const Data& data, const DataValidatedCallback& dataCallback,
+                           const std::shared_ptr<const void>& ticket)
 {
   if (!shouldCache(data)) {
     dataCallback(data);
     return;
   }
 
-  const auto ticket = m_worker->require();
+  if (m_worker->isCurrent()) {
+    m_dataStore->insert(data);
+    dataCallback(data);
+    return;
+  }
+
   m_worker->post([this, data, dataCallback, ticket] {
     m_dataStore->insert(data);
     m_worker->onFace([data, dataCallback] { dataCallback(data); }, ticket);

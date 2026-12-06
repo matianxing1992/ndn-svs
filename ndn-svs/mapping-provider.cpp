@@ -300,15 +300,33 @@ MappingProvider::fetchNameMapping(const MissingDataInfo& info,
 {
   if (info.low == 0 || info.high < info.low)
     NDN_THROW(std::invalid_argument("mapping query must have a positive closed sequence range"));
-  Name queryName = getMappingQueryDataName(info);
-  Interest interest(queryName);
+  const auto ticket = m_worker->require();
+  if (!m_worker->post([this, info, onValidated, onTimeout, nRetries, ticket] {
+    fetchMappings(info, onValidated, onTimeout, nRetries, false, ticket);
+  }, ticket)) {
+    NDN_THROW(std::runtime_error("SVS worker closed before admitting mapping query"));
+  }
+}
+
+void
+MappingProvider::fetchMappings(const MissingDataInfo& info, const MappingListCallback& onValidated,
+                               const TimeoutCallback& onTimeout, int nRetries, bool onWorker,
+                               const std::shared_ptr<const void>& ticket)
+{
+  Interest interest(getMappingQueryDataName(info));
   interest.setCanBePrefix(false);
   interest.setMustBeFresh(false);
   interest.setInterestLifetime(2_s);
-
-  auto onFailure = [this, onValidated, onTimeout, interest, info, nRetries] (const Interest&) {
+  auto notifyFailure = [this, onTimeout, onWorker, ticket] (const Interest& request) {
+    if (onWorker)
+      onTimeout(request);
+    else
+      m_worker->onFace([onTimeout, request] { onTimeout(request); }, ticket);
+  };
+  auto onFailure = [this, onValidated, onTimeout, notifyFailure, interest, info, nRetries,
+                    onWorker, ticket] (const Interest&) {
     if (info.low == info.high) {
-      onTimeout(interest);
+      notifyFailure(interest);
       return;
     }
     // Retry an unanswered or incomplete range as smaller exact queries.
@@ -316,13 +334,21 @@ MappingProvider::fetchNameMapping(const MissingDataInfo& info,
     auto right = info;
     left.high = info.low + (info.high - info.low) / 2;
     right.low = left.high + 1;
-    fetchNameMapping(left, onValidated, onTimeout, nRetries);
-    fetchNameMapping(right, onValidated, onTimeout, nRetries);
+    fetchMappings(left, onValidated, onTimeout, nRetries, onWorker, ticket);
+    if (auto rightTicket = m_worker->reserve()) {
+      fetchMappings(right, onValidated, onTimeout, nRetries, onWorker, rightTicket);
+    }
+    else {
+      notifyFailure(Interest(getMappingQueryDataName(right)));
+    }
   };
 
-  auto onDataValidated = [this, onValidated, onFailure, interest, info] (const Data& data) {
+  auto onDataValidated = [this, onValidated, onFailure, interest, info, onWorker,
+                          ticket] (const Data& data) {
     MappingList list;
     try {
+      if (data.getName() != interest.getName())
+        NDN_THROW(ndn::tlv::Error("MappingData does not match the requested name"));
       Block block = data.getContent().blockFromValue();
       list = MappingList(block);
       std::set<SeqNo> sequences;
@@ -352,15 +378,16 @@ MappingProvider::fetchNameMapping(const MissingDataInfo& info,
       onFailure(interest);
       return;
     }
-    onValidated(list);
+    if (onWorker)
+      onValidated(list);
+    else
+      m_worker->onFace([onValidated, list = std::move(list)] { onValidated(list); }, ticket);
   };
 
-  m_fetcher.expressInterest(interest,
-                            std::bind(onDataValidated, _2),
-                            std::bind(onFailure, _1), // Nack
-                            onFailure,
-                            info.low == info.high ? nRetries : 0,
-                            [onTimeout, interest] (auto&&...) { onTimeout(interest); });
+  m_fetcher.submit(interest, std::bind(onDataValidated, _2), std::bind(onFailure, _1),
+                   onFailure, info.low == info.high ? nRetries : 0,
+                   [notifyFailure, interest] (auto&&...) { notifyFailure(interest); },
+                   true, ticket);
 }
 
 Name

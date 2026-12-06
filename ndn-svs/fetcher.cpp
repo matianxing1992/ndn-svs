@@ -45,122 +45,198 @@ Fetcher::~Fetcher()
 }
 
 void
-Fetcher::expressInterest(const ndn::Interest& interest,
-                         const ndn::DataCallback& afterSatisfied,
-                         const ndn::NackCallback& afterNacked,
-                         const ndn::TimeoutCallback& afterTimeout,
+Fetcher::expressInterest(const Interest& interest, const DataCallback& afterSatisfied,
+                         const NackCallback& afterNacked, const TimeoutCallback& afterTimeout,
                          int nRetries,
                          const ndn::security::DataValidationFailureCallback& afterValidationFailed)
 {
-  uint64_t id = ++m_interestIdCounter;
-  m_interestQueue.push({
-    id,
-    interest,
-    afterSatisfied,
-    afterNacked,
-    afterTimeout,
-    nRetries,
-    m_securityOptions.nRetriesOnValidationFail,
-    afterValidationFailed,
-  });
+  submit(interest, afterSatisfied, afterNacked, afterTimeout, nRetries, afterValidationFailed, false);
+}
+
+void
+Fetcher::submit(const Interest& interest, const DataCallback& afterSatisfied,
+                const NackCallback& afterNacked, const TimeoutCallback& afterTimeout, int nRetries,
+                const ndn::security::DataValidationFailureCallback& afterValidationFailed,
+                bool onWorker, Ticket ticket)
+{
+  if (!ticket)
+    ticket = m_worker->require();
+  QueuedInterest request{0, interest, afterSatisfied, afterNacked, afterTimeout, nRetries,
+                         m_securityOptions.nRetriesOnValidationFail, afterValidationFailed,
+                         onWorker, ticket};
+  if (m_worker->isCurrent()) {
+    push(std::move(request));
+  }
+  else if (!m_worker->post([this, request = std::move(request)]() mutable {
+    push(std::move(request));
+  }, ticket)) {
+    NDN_THROW(std::runtime_error("SVS worker closed before admitting a fetch"));
+  }
+}
+
+void
+Fetcher::push(QueuedInterest request)
+{
+  request.id = ++m_interestIdCounter;
+  m_interestQueue.push(std::make_shared<const QueuedInterest>(std::move(request)));
   processQueue();
 }
 
 void
-Fetcher::expressInterest(const QueuedInterest& qi)
+Fetcher::retry(QueuedInterest request)
 {
-  QueuedInterest qiNew(qi);
-  qiNew.id = ++m_interestIdCounter;
-
-  Interest newNonceInterest(qiNew.interest);
-  newNonceInterest.refreshNonce();
-  qiNew.interest = newNonceInterest;
-
-  m_interestQueue.push(qiNew);
-  processQueue();
+  request.interest.refreshNonce();
+  push(std::move(request));
 }
 
 void
 Fetcher::processQueue()
 {
-  while (!m_interestQueue.empty() && m_pendingInterests.size() < m_windowSize) {
-    QueuedInterest i = m_interestQueue.front();
+  while (!m_interestQueue.empty() && m_pendingAttempts.size() < WINDOW_SIZE) {
+    auto attempt = std::move(m_interestQueue.front());
     m_interestQueue.pop();
-
-    m_pendingInterests[i.id] = m_face.expressInterest(i.interest,
-                                                      std::bind(&Fetcher::onData, this, _1, _2, i),
-                                                      std::bind(&Fetcher::onNack, this, _1, _2, i),
-                                                      std::bind(&Fetcher::onTimeout, this, _1, i));
+    m_pendingAttempts.insert(attempt->id);
+    m_worker->onFace([this, attempt] { expressOnFace(attempt); }, attempt->ticket);
   }
 }
 
-void
-Fetcher::onData(const Interest& interest, const Data& data, const QueuedInterest& qi)
+bool
+Fetcher::retirePending(uint64_t id)
 {
-  m_pendingInterests.erase(qi.id);
+  if (m_pendingAttempts.erase(id) == 0)
+    return false;
   processQueue();
-
-  if (m_securityOptions.validator == nullptr) {
-    // No validator provided
-    qi.afterSatisfied(interest, data);
-  } else {
-    const std::weak_ptr<int> lifetime = m_lifetime;
-    auto onDataValidated = [qi, lifetime] (const Data& data) {
-      if (!lifetime.expired())
-        qi.afterSatisfied(qi.interest, data);
-    };
-
-    auto onValidationFailed = [this, qi, lifetime] (const Data& data,
-                                                    const ValidationError& error) {
-      if (lifetime.expired())
-        return;
-      if (qi.nRetriesOnValidationFail > 0) {
-        this->m_scheduler.schedule(
-          ndn::time::milliseconds(this->m_securityOptions.millisBeforeRetryOnValidationFail), [this, qi] {
-            QueuedInterest qiNew(qi);
-            qiNew.nRetriesOnValidationFail--;
-            this->expressInterest(qiNew);
-          });
-        return;
-      }
-
-      if (qi.afterValidationFailed) {
-        qi.afterValidationFailed(data, error);
-      }
-    };
-
-    auto validator = m_securityOptions.validator;
-    validator->validate(data, onDataValidated, onValidationFailed);
-  }
+  return true;
 }
 
 void
-Fetcher::onNack(const ndn::Interest& interest, const ndn::lp::Nack& nack, const QueuedInterest& qi)
+Fetcher::dispatch(const Attempt& attempt, std::function<void()> callback)
 {
-  m_pendingInterests.erase(qi.id);
-  processQueue();
-  qi.afterNacked(interest, nack);
+  if (attempt->onWorker)
+    callback();
+  else
+    m_worker->onFace(std::move(callback), attempt->ticket);
 }
 
 void
-Fetcher::onTimeout(const Interest& interest, const QueuedInterest& qi)
+Fetcher::expressOnFace(const Attempt& attempt)
+try
 {
-  m_pendingInterests.erase(qi.id);
+  const std::weak_ptr<int> lifetime = m_lifetime;
+  auto pending = m_face.expressInterest(
+    attempt->interest,
+    [this, lifetime, attempt] (const Interest& interest, const Data& data) {
+      if (!lifetime.expired() && m_pendingInterests.erase(attempt->id) != 0)
+        validateOnFace(attempt, interest, data);
+    },
+    [this, lifetime, attempt] (const Interest& interest, const lp::Nack& nack) {
+      if (lifetime.expired() || m_pendingInterests.erase(attempt->id) == 0)
+        return;
+      m_worker->post([this, attempt, interest, nack] {
+        if (retirePending(attempt->id))
+          dispatch(attempt, [attempt, interest, nack] { attempt->afterNacked(interest, nack); });
+      }, attempt->ticket);
+    },
+    [this, lifetime, attempt] (const Interest& interest) {
+      if (lifetime.expired() || m_pendingInterests.erase(attempt->id) == 0)
+        return;
+      m_worker->post([this, attempt, interest] {
+        if (!retirePending(attempt->id))
+          return;
+        if (attempt->nRetries == 0) {
+          dispatch(attempt, [attempt, interest] { attempt->afterTimeout(interest); });
+          return;
+        }
+        QueuedInterest next = *attempt;
+        if (next.nRetries > 0) {
+          --next.nRetries;
+        }
+        else {
+          next.interest.setInterestLifetime(
+            std::min(next.interest.getInterestLifetime() * 2, time::milliseconds(30_s)));
+        }
+        retry(std::move(next));
+      }, attempt->ticket);
+    });
+  m_pendingInterests.emplace(attempt->id, std::move(pending));
+}
+catch (...) {
+  m_worker->post([this, attempt] {
+    if (retirePending(attempt->id))
+      dispatch(attempt, [attempt] { attempt->afterTimeout(attempt->interest); });
+  }, attempt->ticket);
+}
 
-  if (qi.nRetries == 0) {
-    processQueue();
-    return qi.afterTimeout(interest);
+void
+Fetcher::validateOnFace(const Attempt& attempt, const Interest& interest, const Data& data)
+try
+{
+  if (!m_securityOptions.validator) {
+    m_worker->post([this, attempt, interest, data] {
+      if (retirePending(attempt->id))
+        dispatch(attempt, [attempt, interest, data] { attempt->afterSatisfied(interest, data); });
+    }, attempt->ticket);
+    return;
   }
 
-  QueuedInterest qiNew(qi);
-  if (qiNew.nRetries > 0) {
-    qiNew.nRetries--;
-  }
-  else {
-    qiNew.interest.setInterestLifetime(
-      std::min(qiNew.interest.getInterestLifetime() * 2, time::milliseconds(30_s)));
-  }
-  expressInterest(qiNew);
+  m_worker->post([this, attempt] {
+    if (retirePending(attempt->id))
+      m_validatingAttempts.insert(attempt->id);
+  }, attempt->ticket);
+
+  const std::weak_ptr worker = m_worker;
+  auto validator = m_securityOptions.validator;
+  validator->validate(
+    data,
+    [this, worker, attempt] (const Data& validated) {
+      if (auto owner = worker.lock()) {
+        owner->post([this, attempt, validated] {
+          if (m_validatingAttempts.erase(attempt->id) != 0) {
+            dispatch(attempt, [attempt, validated] {
+              attempt->afterSatisfied(attempt->interest, validated);
+            });
+          }
+        }, attempt->ticket);
+      }
+    },
+    [this, worker, attempt] (const Data& rejected, const ValidationError& error) {
+      if (auto owner = worker.lock()) {
+        owner->post([this, attempt, rejected, error] {
+          if (m_validatingAttempts.erase(attempt->id) == 0)
+            return;
+          if (attempt->nRetriesOnValidationFail == 0) {
+            if (attempt->afterValidationFailed) {
+              dispatch(attempt, [attempt, rejected, error] {
+                attempt->afterValidationFailed(rejected, error);
+              });
+            }
+            return;
+          }
+          auto delay = time::milliseconds(m_securityOptions.millisBeforeRetryOnValidationFail);
+          m_worker->onFace([this, attempt, delay] {
+            auto event = m_scheduler.schedule(delay, [this, attempt] {
+              m_retryEvents.erase(attempt->id);
+              m_worker->post([this, attempt] {
+                QueuedInterest next = *attempt;
+                --next.nRetriesOnValidationFail;
+                retry(std::move(next));
+              }, attempt->ticket);
+            });
+            m_retryEvents.emplace(attempt->id, std::move(event));
+          }, attempt->ticket);
+        }, attempt->ticket);
+      }
+    });
+}
+catch (const std::exception& error) {
+  ValidationError failure(security::ValidationError::POLICY_ERROR, error.what());
+  m_worker->post([this, attempt, data, failure] {
+    if (m_validatingAttempts.erase(attempt->id) != 0 && attempt->afterValidationFailed) {
+      dispatch(attempt, [attempt, data, failure] {
+        attempt->afterValidationFailed(data, failure);
+      });
+    }
+  }, attempt->ticket);
 }
 
 } // namespace ndn::svs

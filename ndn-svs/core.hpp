@@ -283,6 +283,8 @@ private:
   ndn::ScopedRegisteredPrefixHandle m_syncRegisteredPrefix;
 
   const UpdateCallback m_onUpdate;
+  std::function<bool()> m_admitUpdate;
+  std::function<void(std::vector<MissingDataInfo>, Ticket)> m_onWorkerUpdate;
 
   // State
   VersionVector m_vv;
