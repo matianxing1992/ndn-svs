@@ -132,10 +132,13 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
   , m_scheduler(m_face.getIoContext())
   , m_mappingProvider(syncPrefix, nodePrefix, face, securityOptions, m_worker)
 {
-  if (m_opts.useMappingPiggyback)
-    m_svsync.getCore().setGetExtraBlockCallback(std::bind(&SVSPubSub::onGetExtraData, this, _1));
-  m_svsync.getCore().setRecvExtraBlockCallback(
-    std::bind(&SVSPubSub::onRecvExtraData, this, _1, _2));
+  auto& core = m_svsync.getCore();
+  if (m_opts.useMappingPiggyback) {
+    core.m_getExtraBlock = std::bind(&SVSPubSub::onGetExtraData, this, _1);
+    core.m_getExtraOnWorker = true;
+  }
+  core.m_recvExtraBlock = std::bind(&SVSPubSub::onRecvExtraData, this, _1, _2);
+  core.m_receiveExtraOnWorker = true;
 }
 
 SVSPubSub::~SVSPubSub()
@@ -153,7 +156,46 @@ SVSPubSub::publish(const Name& name,
                    time::milliseconds freshnessPeriod,
                    std::vector<Block> mappingBlocks)
 {
-  std::lock_guard<std::mutex> lock(m_svsync.m_publicationMutex);
+  const auto ticket = m_worker->require();
+  return m_worker->call([&] {
+    return prepareAndPublish(name, value, nodePrefix, freshnessPeriod,
+                             std::move(mappingBlocks), ticket);
+  });
+}
+
+void
+SVSPubSub::publishAsync(const Name& name, Buffer value, PublishCallback complete,
+                        const Name& nodePrefix, time::milliseconds freshnessPeriod,
+                        std::vector<Block> mappingBlocks)
+{
+  if (!complete)
+    NDN_THROW(std::invalid_argument("publishAsync requires a completion callback"));
+  const auto ticket = m_worker->require(value.size());
+  const bool accepted = m_worker->post([this, name, value = std::move(value),
+                                        complete = std::move(complete), nodePrefix,
+                                        freshnessPeriod, mappingBlocks = std::move(mappingBlocks),
+                                        ticket]() mutable {
+    SeqNo seqNo = 0;
+    std::exception_ptr error;
+    try {
+      seqNo = prepareAndPublish(name, make_span(value.data(), value.size()), nodePrefix,
+                                freshnessPeriod, std::move(mappingBlocks), ticket);
+    }
+    catch (...) {
+      error = std::current_exception();
+    }
+    m_worker->onFace([complete = std::move(complete), seqNo, error] { complete(seqNo, error); },
+                     ticket);
+  }, ticket);
+  if (!accepted)
+    NDN_THROW(std::runtime_error("SVS worker closed before admitting publication"));
+}
+
+SeqNo
+SVSPubSub::prepareAndPublish(const Name& name, span<const uint8_t> value, const Name& nodePrefix,
+                              time::milliseconds freshnessPeriod, std::vector<Block> mappingBlocks,
+                              const std::shared_ptr<const void>& ticket)
+{
   const NodeID nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
   const auto bootstrapTime = m_svsync.getCore().getBootstrapTime();
   const SeqNo previous = m_svsync.getCore().getSeqNo(nid);
@@ -161,6 +203,7 @@ SVSPubSub::publish(const Name& name,
     NDN_THROW(std::overflow_error("publication sequence number is exhausted"));
   const SeqNo seqNo = previous + 1;
   const auto limit = std::min(m_opts.maxPacketSize, ndn::MAX_NDN_PACKET_SIZE);
+  const auto outerName = m_svsync.getDataName(nid, bootstrapTime, seqNo);
   std::shared_ptr<const Data> outer;
   std::vector<std::shared_ptr<const Data>> packets;
   if (value.size() <= limit) {
@@ -170,8 +213,7 @@ SVSPubSub::publish(const Name& name,
     m_securityOptions.pubSigner->sign(packet);
     outer = m_svsync.prepareDataPacket(packet.wireEncode(),
                                        std::max(freshnessPeriod, 1_ms),
-                                       nid,
-                                       seqNo,
+                                       outerName,
                                        std::nullopt,
                                        std::nullopt,
                                        ndn::tlv::Data,
@@ -196,8 +238,7 @@ SVSPubSub::publish(const Name& name,
         m_securityOptions.pubSigner->sign(packet);
         auto segment = m_svsync.prepareDataPacket(packet.wireEncode(),
                                                   std::max(freshnessPeriod, 1_ms),
-                                                  nid,
-                                                  seqNo,
+                                                  outerName,
                                                   i,
                                                   finalBlock,
                                                   ndn::tlv::Data,
@@ -217,42 +258,52 @@ SVSPubSub::publish(const Name& name,
     packets.push_back(outer);
   }
 
-  insertMapping(nid, bootstrapTime, seqNo, name, mappingBlocks);
-  for (const auto& packet : packets)
-    m_svsync.getDataStore().insert(*packet);
-  m_svsync.getCore().updateSeqNo(seqNo, nid);
-  if (outer)
-    m_face.put(*outer);
+  commitPublication(nid, seqNo, name, std::move(mappingBlocks), packets, outer, ticket);
   return seqNo;
 }
 
 SeqNo
 SVSPubSub::publishPacket(const Data& data, const Name& nodePrefix, std::vector<Block> mappingBlocks)
 {
-  std::lock_guard<std::mutex> lock(m_svsync.m_publicationMutex);
-  if (data.getFinalBlock())
-    NDN_THROW(std::invalid_argument(
-      "publishPacket requires unsegmented Data; use publish for segmented blobs"));
-  const NodeID nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
-  const SeqNo previous = m_svsync.getCore().getSeqNo(nid);
-  if (previous == std::numeric_limits<SeqNo>::max())
-    NDN_THROW(std::overflow_error("publication sequence number is exhausted"));
-  const SeqNo seqNo = previous + 1;
-  auto outer = m_svsync.prepareDataPacket(data.wireEncode(),
-                                          std::max(data.getFreshnessPeriod(), 1_ms),
-                                          nid,
-                                          seqNo,
-                                          std::nullopt,
-                                          std::nullopt,
-                                          ndn::tlv::Data,
-                                          m_opts.maxPacketSize);
-  if (!outer)
-    NDN_THROW(std::length_error("publication exceeds the packet size limit"));
-  insertMapping(nid, m_svsync.getCore().getBootstrapTime(), seqNo, data.getName(), mappingBlocks);
-  m_svsync.getDataStore().insert(*outer);
+  const auto ticket = m_worker->require();
+  return m_worker->call([&] {
+    if (data.getFinalBlock())
+      NDN_THROW(std::invalid_argument(
+        "publishPacket requires unsegmented Data; use publish for segmented blobs"));
+    const NodeID nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
+    const SeqNo previous = m_svsync.getCore().getSeqNo(nid);
+    if (previous == std::numeric_limits<SeqNo>::max())
+      NDN_THROW(std::overflow_error("publication sequence number is exhausted"));
+    const SeqNo seqNo = previous + 1;
+    const auto bootstrap = m_svsync.getCore().getBootstrapTime();
+    auto outer = m_svsync.prepareDataPacket(data.wireEncode(),
+                                           std::max(data.getFreshnessPeriod(), 1_ms),
+                                           m_svsync.getDataName(nid, bootstrap, seqNo),
+                                           std::nullopt, std::nullopt, ndn::tlv::Data,
+                                           m_opts.maxPacketSize);
+    if (!outer)
+      NDN_THROW(std::length_error("publication exceeds the packet size limit"));
+    commitPublication(nid, seqNo, data.getName(), std::move(mappingBlocks),
+                      make_span(&outer, 1), outer, ticket);
+    return seqNo;
+  });
+}
+
+void
+SVSPubSub::commitPublication(const NodeID& nid, SeqNo seqNo, const Name& name,
+                             std::vector<Block> mappingBlocks,
+                             span<const std::shared_ptr<const Data>> packets,
+                             const std::shared_ptr<const Data>& unsolicited,
+                             const std::shared_ptr<const void>& ticket)
+{
+  const auto bootstrap = m_svsync.getCore().getBootstrapTime();
+  insertMapping(nid, bootstrap, seqNo, name, std::move(mappingBlocks), ticket);
+  m_svsync.registerDataPrefix(nid, m_svsync.getDataName(nid, bootstrap, 1), ticket);
+  for (const auto& packet : packets)
+    m_svsync.getDataStore().insert(*packet);
   m_svsync.getCore().updateSeqNo(seqNo, nid);
-  m_face.put(*outer);
-  return seqNo;
+  if (unsolicited)
+    m_worker->onFace([this, unsolicited] { m_face.put(*unsolicited); }, ticket);
 }
 
 void
@@ -260,7 +311,8 @@ SVSPubSub::insertMapping(const NodeID& nid,
                          BootstrapTime bootstrapTime,
                          SeqNo seqNo,
                          const Name& name,
-                         std::vector<Block> additional)
+                         std::vector<Block> additional,
+                         const std::shared_ptr<const void>& ticket)
 {
   // additional is a copy deliberately
   // this way we can add well-known mappings to the list
@@ -273,11 +325,10 @@ SVSPubSub::insertMapping(const NodeID& nid,
 
   // create mapping entry
   MappingEntryPair entry = { name, additional };
-  m_mappingProvider.addLocalNode(nid);
+  m_mappingProvider.addLocalNode(nid, ticket);
   m_mappingProvider.insertMapping(nid, bootstrapTime, seqNo, entry);
 
   // notify subscribers in next sync interest
-  std::lock_guard<std::mutex> lock(m_notificationMutex);
   if (m_opts.useMappingPiggyback && (m_notificationMappingList.nodeId == EMPTY_NAME ||
                                      m_notificationMappingList.nodeId == nid)) {
     m_notificationMappingList.nodeId = nid;
@@ -738,7 +789,6 @@ SVSPubSub::cleanUpFetch(const PublicationKey& publication)
 Block
 SVSPubSub::onGetExtraData(const VersionVector& vv)
 {
-  std::lock_guard<std::mutex> lock(m_notificationMutex);
   if (m_notificationMappingList.pairs.empty())
     return {};
   const auto node = std::find_if(vv.begin(), vv.end(), [&] (const auto& entry) {

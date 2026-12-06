@@ -127,6 +127,9 @@ private:
                   const SecurityOptions& securityOptions,
                   const std::shared_ptr<detail::Worker>& worker);
 
+  void addLocalNode(const NodeID& id, const std::shared_ptr<const void>& ticket);
+  void replyToMappingQuery(const Interest& interest, const std::shared_ptr<const void>& ticket);
+
   /** @brief Build and sign a one-entry mapping response, then check its encoded size. */
   void validateMappingSize(const NodeID& id,
                            BootstrapTime bootstrapTime,
@@ -141,10 +144,10 @@ private:
   const SecurityOptions m_securityOptions;
 
   std::map<NodeID, ndn::ScopedRegisteredPrefixHandle> m_interestFilters;
+  std::set<NodeID> m_localNodes;
 
   std::map<Name, MappingEntryPair> m_map;
   std::map<Name, std::shared_ptr<const Data>> m_localMappingPackets;
-  std::mutex m_mutex;
   std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
 };
 

@@ -295,6 +295,9 @@ private:
   RecvExtraBlockCallback m_recvExtraBlock;
   bool m_waitingForRecvExtra = false;
   bool m_waitingForGetExtra = false;
+  bool m_receiveExtraOnWorker = false;
+  bool m_getExtraOnWorker = false;
+  bool m_sendRequested = false;
   std::deque<ReceivedSync> m_validatedSync;
   uint64_t m_sendGeneration = 0;
   uint64_t m_timerGeneration = 0;

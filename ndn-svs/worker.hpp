@@ -40,7 +40,8 @@ public:
   /** Own the capacity for an asynchronous operation until its last continuation retires. */
   using Ticket = std::shared_ptr<const void>;
 
-  Ticket reserve();
+  Ticket reserve(size_t bytes = 0);
+  Ticket require(size_t bytes = 0);
   bool post(Task task, Ticket ticket);
   void onFace(Task task, Ticket ticket = {});
 
@@ -68,6 +69,7 @@ private:
   {
     std::atomic_bool closed{false};
     std::atomic_size_t outstanding{0};
+    std::atomic_size_t bytes{0};
   };
 
   struct Command

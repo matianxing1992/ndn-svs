@@ -195,18 +195,17 @@ private:
              std::optional<BootstrapTime> bootstrapTime,
              const std::shared_ptr<detail::Worker>& worker);
 
-  void registerDataPrefix(const NodeID& nid);
+  void registerDataPrefix(const NodeID& nid, const Name& firstDataName,
+                          const std::shared_ptr<const void>& ticket);
 
   /**
    * Build and sign Data without storing it or advancing the publication sequence number.
    * Omit both segment fields for an unsegmented packet. Returns nullptr if its
    * encoded size exceeds maxPacketSize or MAX_NDN_PACKET_SIZE.
-   * Schedules serving-prefix registration if needed when the packet fits.
    */
   std::shared_ptr<const Data> prepareDataPacket(const Block& content,
                                                 time::milliseconds freshness,
-                                                const NodeID& nid,
-                                                SeqNo seq,
+                                                Name dataName,
                                                 std::optional<size_t> segNo,
                                                 std::optional<Name::Component> finalBlock,
                                                 uint32_t contentType,
@@ -241,7 +240,7 @@ private:
   Face& m_face;
   ndn::ScopedRegisteredPrefixHandle m_registeredDataPrefix;
   std::map<NodeID, ndn::ScopedRegisteredPrefixHandle> m_registeredAliases;
-  std::mutex m_aliasMutex;
+  std::set<NodeID> m_localAliases;
   std::mutex m_publicationMutex;
   Fetcher m_fetcher;
 

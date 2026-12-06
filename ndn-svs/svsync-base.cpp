@@ -101,23 +101,33 @@ SVSyncBase::publishData(const Block& content,
                         const NodeID& id,
                         uint32_t contentType)
 {
-  std::lock_guard<std::mutex> lock(m_publicationMutex);
-  NodeID pubId = id != EMPTY_NODE_ID ? id : m_id;
-  const SeqNo previous = m_core.getSeqNo(pubId);
-  if (previous == std::numeric_limits<SeqNo>::max())
-    NDN_THROW(std::overflow_error("publication sequence number is exhausted"));
-  const SeqNo newSeq = previous + 1;
-
-  auto data =
-    prepareDataPacket(content, freshness, pubId, newSeq, std::nullopt, std::nullopt, contentType);
-  if (!data)
-    NDN_THROW(std::length_error("Data exceeds the packet size limit"));
-
-  m_dataStore->insert(*data);
-  m_core.updateSeqNo(newSeq, pubId);
-  m_face.put(*data);
-
-  return newSeq;
+  std::lock_guard lock(m_publicationMutex);
+  const auto ticket = m_worker->require();
+  const NodeID pubId = id != EMPTY_NODE_ID ? id : m_id;
+  const auto bootstrap = m_core.getBootstrapTime();
+  for (;;) {
+    const SeqNo previous = m_core.getSeqNo(pubId);
+    if (previous == std::numeric_limits<SeqNo>::max())
+      NDN_THROW(std::overflow_error("publication sequence number is exhausted"));
+    const SeqNo newSeq = previous + 1;
+    const Name dataName = getDataName(pubId, bootstrap, newSeq);
+    const Name firstName = getDataName(pubId, bootstrap, 1);
+    const bool committed = m_worker->call([&] {
+      if (m_core.getSeqNo(pubId) != previous)
+        return false;
+      auto data = prepareDataPacket(content, freshness, dataName,
+                                    std::nullopt, std::nullopt, contentType);
+      if (!data)
+        NDN_THROW(std::length_error("Data exceeds the packet size limit"));
+      registerDataPrefix(pubId, firstName, ticket);
+      m_dataStore->insert(*data);
+      m_core.updateSeqNo(newSeq, pubId);
+      m_worker->onFace([this, data] { m_face.put(*data); }, ticket);
+      return true;
+    });
+    if (committed)
+      return newSeq;
+  }
 }
 
 void
@@ -129,17 +139,23 @@ SVSyncBase::insertDataSegment(const Block& content,
                               const Name::Component& finalBlock,
                               uint32_t contentType)
 {
-  auto data = prepareDataPacket(content, freshness, nid, seq, segNo, finalBlock, contentType);
-  if (!data)
-    NDN_THROW(std::length_error("Data exceeds the packet size limit"));
-  m_dataStore->insert(*data);
+  const auto ticket = m_worker->require();
+  const auto bootstrap = m_core.getBootstrapTime();
+  const Name dataName = getDataName(nid, bootstrap, seq);
+  const Name firstName = getDataName(nid, bootstrap, 1);
+  m_worker->call([&] {
+    auto data = prepareDataPacket(content, freshness, dataName, segNo, finalBlock, contentType);
+    if (!data)
+      NDN_THROW(std::length_error("Data exceeds the packet size limit"));
+    registerDataPrefix(nid, firstName, ticket);
+    m_dataStore->insert(*data);
+  });
 }
 
 std::shared_ptr<const Data>
 SVSyncBase::prepareDataPacket(const Block& content,
                               time::milliseconds freshness,
-                              const NodeID& nid,
-                              SeqNo seq,
+                              Name dataName,
                               std::optional<size_t> segNo,
                               std::optional<Name::Component> finalBlock,
                               uint32_t contentType,
@@ -147,7 +163,6 @@ SVSyncBase::prepareDataPacket(const Block& content,
 {
   if (segNo.has_value() != finalBlock.has_value())
     NDN_THROW(std::invalid_argument("segment number and FinalBlockId must be specified together"));
-  Name dataName = getDataName(nid, m_core.getBootstrapTime(), seq);
   if (segNo)
     dataName.appendVersion(0).appendSegment(*segNo);
   auto data = std::make_shared<Data>(dataName);
@@ -158,24 +173,19 @@ SVSyncBase::prepareDataPacket(const Block& content,
   m_securityOptions.dataSigner->sign(*data);
   if (data->wireEncode().size() > std::min(maxPacketSize, ndn::MAX_NDN_PACKET_SIZE))
     return nullptr;
-  registerDataPrefix(nid);
   return data;
 }
 
 void
-SVSyncBase::registerDataPrefix(const NodeID& nid)
+SVSyncBase::registerDataPrefix(const NodeID& nid, const Name& firstDataName,
+                               const std::shared_ptr<const void>& ticket)
 {
-  const auto prefix = getDataName(nid, m_core.getBootstrapTime(), 1).getPrefix(-2);
-  if (m_dataPrefix.isPrefixOf(prefix))
+  const auto prefix = firstDataName.getPrefix(-2);
+  if (m_dataPrefix.isPrefixOf(prefix) || !m_localAliases.insert(nid).second)
     return;
-  std::lock_guard<std::mutex> lock(m_aliasMutex);
-  if (!m_registeredAliases.emplace(nid, ndn::ScopedRegisteredPrefixHandle()).second)
-    return;
-  const std::weak_ptr<int> lifetime = m_lifetime;
-  boost::asio::post(m_face.getIoContext(), [this, nid, prefix, lifetime] {
-    if (lifetime.expired())
-      return;
-    std::lock_guard<std::mutex> lock(m_aliasMutex);
+
+  m_worker->onFace([this, nid, prefix] {
+    const std::weak_ptr<int> lifetime = m_lifetime;
     auto registration = std::make_shared<ndn::RegisteredPrefixHandle>();
     *registration = m_face.setInterestFilter(
       prefix,
@@ -188,16 +198,20 @@ SVSyncBase::registerDataPrefix(const NodeID& nid)
           registration->unregister();
       },
       [] (auto&&...) {});
-    m_registeredAliases.at(nid) = *registration;
-  });
+    m_registeredAliases.emplace(nid, *registration);
+  }, ticket);
 }
 
 void
 SVSyncBase::onDataInterest(const Interest& interest)
 {
-  auto data = m_dataStore->find(interest);
-  if (data != nullptr)
-    m_face.put(*data);
+  auto ticket = m_worker->reserve();
+  if (ticket) {
+    m_worker->post([this, interest, ticket] {
+      if (auto data = m_dataStore->find(interest))
+        m_worker->onFace([this, data] { m_face.put(*data); }, ticket);
+    }, ticket);
+  }
 }
 
 void
@@ -238,10 +252,16 @@ SVSyncBase::fetchData(const NodeID& nid,
 void
 SVSyncBase::onDataValidated(const Data& data, const DataValidatedCallback& dataCallback)
 {
-  if (shouldCache(data))
-    m_dataStore->insert(data);
+  if (!shouldCache(data)) {
+    dataCallback(data);
+    return;
+  }
 
-  dataCallback(data);
+  const auto ticket = m_worker->require();
+  m_worker->post([this, data, dataCallback, ticket] {
+    m_dataStore->insert(data);
+    m_worker->onFace([data, dataCallback] { dataCallback(data); }, ticket);
+  }, ticket);
 }
 
 void

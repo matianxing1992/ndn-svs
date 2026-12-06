@@ -233,6 +233,15 @@ SVSyncCore::onSyncInterestValidated(ReceivedSync received)
 
   // Use piggyback mappings only after a configured validator has accepted the Data.
   if (extra.isValid() && m_recvExtraBlock && m_securityOptions.validator) {
+    if (m_receiveExtraOnWorker) {
+      try {
+        m_recvExtraBlock(extra, *vvOther);
+      }
+      catch (const std::exception&) {
+      }
+      applySync(*vvOther, received.incomingFace, std::move(received.ticket));
+      return;
+    }
     m_waitingForRecvExtra = true;
     auto ticket = received.ticket;
     m_worker->onFace([this, worker = m_worker, callback = m_recvExtraBlock,
@@ -351,6 +360,11 @@ SVSyncCore::sendSyncInterest()
   auto snapshot = getStateSnapshot();
   if (!m_getExtraBlock) {
     encodeSyncInterest(std::move(snapshot), {});
+    return;
+  }
+  if (m_getExtraOnWorker) {
+    auto extra = m_getExtraBlock(snapshot);
+    encodeSyncInterest(std::move(snapshot), extra);
     return;
   }
 
@@ -500,19 +514,30 @@ SVSyncCore::updateSeqNo(const SeqNo& seq, const NodeID& nid)
     m_vv.set(t_nid, m_bootstrapTime, seq);
   }
 
-  retxSyncInterest(true);
+  if (!std::exchange(m_sendRequested, true)) {
+    m_worker->post([this] {
+      m_sendRequested = false;
+      retxSyncInterest(true);
+    }, m_timerTicket);
+  }
 }
 
 void
 SVSyncCore::setGetExtraBlockCallback(const GetExtraBlockCallback& callback)
 {
-  m_worker->call([this, callback] { m_getExtraBlock = callback; });
+  m_worker->call([this, callback] {
+    m_getExtraBlock = callback;
+    m_getExtraOnWorker = false;
+  });
 }
 
 void
 SVSyncCore::setRecvExtraBlockCallback(const RecvExtraBlockCallback& callback)
 {
-  m_worker->call([this, callback] { m_recvExtraBlock = callback; });
+  m_worker->call([this, callback] {
+    m_recvExtraBlock = callback;
+    m_receiveExtraOnWorker = false;
+  });
 }
 
 std::set<NodeID>

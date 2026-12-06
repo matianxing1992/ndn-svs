@@ -28,7 +28,7 @@
 #include <ndn-cxx/util/scheduler.hpp>
 #include <ndn-cxx/util/segment-fetcher.hpp>
 
-#include <mutex>
+#include <exception>
 #include <set>
 #include <tuple>
 
@@ -159,6 +159,17 @@ public:
                 time::milliseconds freshnessPeriod = FRESH_FOREVER,
                 std::vector<Block> mappingBlocks = {});
 
+  using PublishCallback = std::function<void(SeqNo, std::exception_ptr)>;
+
+  /** Submit an owned publication without blocking Face.
+   *  Throws if admission fails. Once admitted, @p complete is called on Face with the
+   *  committed sequence or with sequence zero and an error, unless the instance closes.
+   */
+  void publishAsync(const Name& name, Buffer value, PublishCallback complete,
+                    const Name& nodePrefix = EMPTY_NAME,
+                    time::milliseconds freshnessPeriod = FRESH_FOREVER,
+                    std::vector<Block> mappingBlocks = {});
+
   /**
    * @brief Subscribe to a application name prefix.
    *
@@ -265,7 +276,18 @@ private:
                      BootstrapTime bootstrapTime,
                      SeqNo seqNo,
                      const Name& name,
-                     std::vector<Block> additional);
+                     std::vector<Block> additional,
+                     const std::shared_ptr<const void>& ticket);
+
+  SeqNo prepareAndPublish(const Name& name, span<const uint8_t> value, const Name& nodePrefix,
+                          time::milliseconds freshnessPeriod, std::vector<Block> mappingBlocks,
+                          const std::shared_ptr<const void>& ticket);
+
+  void commitPublication(const NodeID& nid, SeqNo seqNo, const Name& name,
+                         std::vector<Block> mappingBlocks,
+                         span<const std::shared_ptr<const Data>> packets,
+                         const std::shared_ptr<const Data>& unsolicited,
+                         const std::shared_ptr<const void>& ticket);
 
   /**
    * @brief Get and process mapping from store.
@@ -306,7 +328,6 @@ private:
 
   // MappingList to be sent in the next update with sync interest
   MappingList m_notificationMappingList;
-  std::mutex m_notificationMutex;
 
   uint32_t m_subscriptionCount = 0;
   std::vector<Subscription> m_producerSubscriptions;

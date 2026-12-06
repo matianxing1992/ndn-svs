@@ -99,7 +99,7 @@ public:
 class ObservedSigner final : public BaseSigner
 {
 public:
-  ObservedSigner(std::shared_ptr<BaseSigner> signer, std::function<void()> onSign)
+  ObservedSigner(std::shared_ptr<BaseSigner> signer, std::function<void(const Data&)> onSign)
     : m_signer(std::move(signer))
     , m_onSign(std::move(onSign))
   {
@@ -108,13 +108,13 @@ public:
   void
   sign(Data& data) const override
   {
-    m_onSign();
+    m_onSign(data);
     m_signer->sign(data);
   }
 
 private:
   const std::shared_ptr<BaseSigner> m_signer;
-  const std::function<void()> m_onSign;
+  const std::function<void(const Data&)> m_onSign;
 };
 
 BOOST_AUTO_TEST_SUITE(TestCore)
@@ -234,35 +234,73 @@ BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
   auto bThread = bEntered.get_future();
   auto optsA = SecurityOptions::DEFAULT;
   auto optsB = SecurityOptions::DEFAULT;
-  optsA.dataSigner = std::make_shared<ObservedSigner>(optsA.dataSigner, [&] {
+  optsA.pubSigner = std::make_shared<ObservedSigner>(optsA.pubSigner, [&] (const Data& data) {
+    if (data.getName() == Name("/fail"))
+      throw std::runtime_error("intentional signing failure");
     aEntered.set_value(std::this_thread::get_id());
     gate.wait_for(5s);
   });
-  optsB.dataSigner = std::make_shared<ObservedSigner>(optsB.dataSigner, [&] {
+  std::thread::id aCoreId;
+  std::thread::id aMappingId;
+  std::promise<void> aCoreSigned;
+  auto aCoreReady = aCoreSigned.get_future();
+  std::once_flag firstCoreSign;
+  optsA.dataSigner = std::make_shared<ObservedSigner>(optsA.dataSigner, [&] (const Data& data) {
+    if (Name("/worker-a").isPrefixOf(data.getName())) {
+      std::call_once(firstCoreSign, [&] {
+        aCoreId = std::this_thread::get_id();
+        aCoreSigned.set_value();
+      });
+    }
+  });
+  optsA.mappingSigner = std::make_shared<ObservedSigner>(
+    optsA.mappingSigner ? optsA.mappingSigner : SecurityOptions::DEFAULT.dataSigner,
+    [&] (const Data&) { aMappingId = std::this_thread::get_id(); });
+  optsB.dataSigner = std::make_shared<ObservedSigner>(optsB.dataSigner, [&] (const Data&) {
     bEntered.set_value(std::this_thread::get_id());
   });
 
-  SVSyncCore a(face, "/worker-a", [] (const auto&) {}, optsA, "/a");
+  SVSPubSub a("/worker-a", "/a", face, [] (const auto&) {}, {}, optsA);
   SVSyncCore b(face, "/worker-b", [] (const auto&) {}, optsB, "/b");
-  auto callA = std::async(std::launch::async, [&] { a.updateSeqNo(1); });
-  const bool aIsBlocked = aThread.wait_for(2s) == std::future_status::ready;
+  std::vector<std::pair<SeqNo, std::exception_ptr>> completed;
+  auto onComplete = [&] (SeqNo seq, std::exception_ptr error) {
+    completed.emplace_back(seq, error);
+  };
+  boost::asio::post(face.getIoContext(), [&] {
+    a.publishAsync("/test", Buffer({1, 2, 3}), onComplete);
+  });
+  runIoUntil(face, [&] { return aThread.wait_for(0s) == std::future_status::ready; });
+  const bool aIsBlocked = aThread.wait_for(0s) == std::future_status::ready;
   auto callB = std::async(std::launch::async, [&] { b.updateSeqNo(1); });
-  const bool bFinished = callB.wait_for(2s) == std::future_status::ready;
+  const bool bFinished = bThread.wait_for(2s) == std::future_status::ready;
 
   bool heartbeat = false;
   boost::asio::post(face.getIoContext(), [&] { heartbeat = true; });
+  face.getIoContext().restart();
   face.getIoContext().poll();
-  const bool aStillBlocked = callA.wait_for(0s) == std::future_status::timeout;
+  const bool aStillBlocked = completed.empty();
+  a.publishAsync("/fail", Buffer({4}), onComplete);
   release.set_value();
-  callA.get();
   callB.get();
+  runIoUntil(face, [&] {
+    return completed.size() == 2 && aCoreReady.wait_for(0s) == std::future_status::ready;
+  });
 
-  BOOST_CHECK(aIsBlocked);
-  BOOST_CHECK(bFinished);
+  BOOST_REQUIRE(aIsBlocked);
+  BOOST_REQUIRE(bFinished);
   BOOST_CHECK(heartbeat);
   BOOST_CHECK(aStillBlocked);
+  BOOST_REQUIRE_EQUAL(completed.size(), 2);
+  BOOST_CHECK_EQUAL(completed[0].first, 1);
+  BOOST_CHECK(!completed[0].second);
+  BOOST_CHECK_EQUAL(completed[1].first, 0);
+  BOOST_CHECK(completed[1].second);
+  BOOST_CHECK_EQUAL(a.getSVSync().getCore().getSeqNo(), 1);
+  BOOST_REQUIRE(aCoreReady.wait_for(0s) == std::future_status::ready);
   const auto idA = aThread.get();
   const auto idB = bThread.get();
+  BOOST_CHECK(idA == aCoreId);
+  BOOST_CHECK(idA == aMappingId);
   BOOST_CHECK(idA != idB);
   BOOST_CHECK(idA != std::this_thread::get_id());
   BOOST_CHECK(idB != std::this_thread::get_id());

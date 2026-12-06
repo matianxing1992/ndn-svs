@@ -148,13 +148,17 @@ MappingProvider::~MappingProvider()
 void
 MappingProvider::addLocalNode(const NodeID& id)
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
-  if (!m_interestFilters.emplace(id, ndn::ScopedRegisteredPrefixHandle()).second)
+  const auto ticket = m_worker->require();
+  m_worker->call([&] { addLocalNode(id, ticket); });
+}
+
+void
+MappingProvider::addLocalNode(const NodeID& id, const std::shared_ptr<const void>& ticket)
+{
+  if (!m_localNodes.insert(id).second)
     return;
-  boost::asio::post(m_face.getIoContext(), [this, id, lifetime = std::weak_ptr<int>(m_lifetime)] {
-    if (lifetime.expired())
-      return;
-    std::lock_guard<std::mutex> lock(m_mutex);
+  m_worker->onFace([this, id] {
+    const std::weak_ptr<int> lifetime = m_lifetime;
     auto registration = std::make_shared<ndn::RegisteredPrefixHandle>();
     *registration = m_face.setInterestFilter(
       Name(id).append(m_syncPrefix),
@@ -167,8 +171,8 @@ MappingProvider::addLocalNode(const NodeID& id)
           registration->unregister();
       },
       [] (auto&&...) {});
-    m_interestFilters.at(id) = *registration;
-  });
+    m_interestFilters.emplace(id, *registration);
+  }, ticket);
 }
 
 void
@@ -177,7 +181,10 @@ MappingProvider::insertMapping(const NodeID& nodeId,
                                const SeqNo& seqNo,
                                const MappingEntryPair& entry)
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
+  if (!m_worker->isCurrent()) {
+    m_worker->call([&] { insertMapping(nodeId, bootstrapTime, seqNo, entry); });
+    return;
+  }
   const auto key = makeMappingKey(nodeId, bootstrapTime, seqNo);
   auto packet = m_localMappingPackets.find(key);
   if (packet != m_localMappingPackets.end() &&
@@ -185,7 +192,7 @@ MappingProvider::insertMapping(const NodeID& nodeId,
     m_localMappingPackets.erase(packet);
     packet = m_localMappingPackets.end();
   }
-  if (packet == m_localMappingPackets.end() && m_interestFilters.count(nodeId) != 0)
+  if (packet == m_localMappingPackets.end() && m_localNodes.count(nodeId) != 0)
     validateMappingSize(nodeId, bootstrapTime, seqNo, entry);
   m_map[key] = entry;
 }
@@ -193,8 +200,7 @@ MappingProvider::insertMapping(const NodeID& nodeId,
 MappingEntryPair
 MappingProvider::getMapping(const NodeID& nodeId, BootstrapTime bootstrapTime, const SeqNo& seqNo)
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
-  return m_map.at(makeMappingKey(nodeId, bootstrapTime, seqNo));
+  return m_worker->call([&] { return m_map.at(makeMappingKey(nodeId, bootstrapTime, seqNo)); });
 }
 
 void
@@ -222,6 +228,16 @@ MappingProvider::validateMappingSize(const NodeID& id,
 void
 MappingProvider::onMappingQuery(const Interest& interest)
 {
+  auto ticket = m_worker->reserve();
+  if (ticket) {
+    m_worker->post([this, interest, ticket] { replyToMappingQuery(interest, ticket); }, ticket);
+  }
+}
+
+void
+MappingProvider::replyToMappingQuery(const Interest& interest,
+                                     const std::shared_ptr<const void>& ticket)
+{
   MissingDataInfo query;
   try {
     query = parseMappingQueryDataName(interest.getName());
@@ -248,11 +264,10 @@ MappingProvider::onMappingQuery(const Interest& interest)
     return;
 
   if (query.low == query.high) {
-    std::lock_guard<std::mutex> lock(m_mutex);
     const auto packet =
       m_localMappingPackets.find(makeMappingKey(query.nodeId, query.bootstrapTime, query.low));
     if (packet != m_localMappingPackets.end()) {
-      m_face.put(*packet->second);
+      m_worker->onFace([this, data = packet->second] { m_face.put(*data); }, ticket);
       return;
     }
   }
@@ -265,7 +280,7 @@ MappingProvider::onMappingQuery(const Interest& interest)
   signer->sign(data);
   if (data.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
     return;
-  m_face.put(data);
+  m_worker->onFace([this, data = std::move(data)] { m_face.put(data); }, ticket);
 }
 
 void
@@ -362,7 +377,6 @@ MappingProvider::getMappingQueryDataName(const MissingDataInfo& info)
 MissingDataInfo
 MappingProvider::parseMappingQueryDataName(const Name& name)
 {
-  std::lock_guard<std::mutex> lock(m_mutex);
   MissingDataInfo info;
   if (name.size() < m_syncPrefix.size() + 4)
     NDN_THROW(std::invalid_argument("invalid SVS-PS Mapping query name"));

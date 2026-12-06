@@ -15,6 +15,7 @@ namespace {
 
 constexpr size_t MAX_OPERATIONS = 64;
 constexpr size_t MAX_CONTROL_COMMANDS = 16;
+constexpr size_t MAX_PENDING_BYTES = 8 * 1024 * 1024;
 thread_local const Worker* currentWorker = nullptr;
 
 } // namespace
@@ -31,10 +32,10 @@ Worker::~Worker()
 }
 
 Worker::Ticket
-Worker::reserve()
+Worker::reserve(size_t bytes)
 {
   auto admission = m_admission;
-  if (admission->closed)
+  if (admission->closed || bytes > MAX_PENDING_BYTES)
     return {};
   auto outstanding = admission->outstanding.load();
   do {
@@ -42,7 +43,27 @@ Worker::reserve()
       return {};
   } while (!admission->outstanding.compare_exchange_weak(outstanding, outstanding + 1));
 
-  return Ticket(admission.get(), [admission] (const void*) { --admission->outstanding; });
+  auto retained = admission->bytes.load();
+  do {
+    if (retained > MAX_PENDING_BYTES - bytes) {
+      --admission->outstanding;
+      return {};
+    }
+  } while (!admission->bytes.compare_exchange_weak(retained, retained + bytes));
+
+  return Ticket(admission.get(), [admission, bytes] (const void*) {
+    admission->bytes -= bytes;
+    --admission->outstanding;
+  });
+}
+
+Worker::Ticket
+Worker::require(size_t bytes)
+{
+  auto ticket = reserve(bytes);
+  if (!ticket)
+    throw std::runtime_error("SVS worker is closed or its pending work limit was reached");
+  return ticket;
 }
 
 bool
