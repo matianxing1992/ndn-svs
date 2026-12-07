@@ -18,6 +18,7 @@
 #include "mapping-provider.hpp"
 #include "svspubsub.hpp"
 #include "svsync.hpp"
+#include "sync-protocol.hpp"
 #include "tlv.hpp"
 #include "worker.hpp"
 
@@ -700,6 +701,58 @@ BOOST_AUTO_TEST_CASE(MappingDataUsesV3WireFormat)
   BOOST_REQUIRE_EQUAL(decoded.pairs.size(), 1);
   BOOST_CHECK_EQUAL(decoded.pairs.front().first, 7);
   BOOST_CHECK_EQUAL(decoded.pairs.front().second.first, "/app/data");
+}
+
+BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
+{
+  for (const size_t budget : {1, 4096}) {
+    boost::asio::io_context io;
+    DummyClientFace::Options faceOptions;
+    faceOptions.enableRegistrationReply = true;
+    DummyClientFace producer(io, faceOptions), consumer(io, faceOptions);
+    producer.linkTo(consumer);
+    const Name group("/mapping-budget");
+    const Name publisher("/writer");
+    SVSPubSubOptions options;
+    options.bootstrapTime = 100;
+    options.useMappingPiggyback = true;
+    options.maxApplicationParametersSize = budget;
+    SVSPubSub source(group, publisher, producer, [] (const auto&) {}, options);
+    options.bootstrapTime = 200;
+    SVSPubSub target(group, "/reader", consumer, [] (const auto&) {}, options);
+    size_t delivered = 0;
+    target.subscribe("/app", [&] (const auto& item) {
+      ++delivered;
+      BOOST_CHECK_EQUAL(item.name, "/app/item");
+      BOOST_CHECK_EQUAL(item.seqNo, 1);
+      BOOST_REQUIRE_EQUAL(item.data.size(), 1);
+      BOOST_CHECK_EQUAL(item.data.front(), 42);
+    });
+    BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{42}), 1);
+    runIoUntil(consumer, [&] { return delivered == 1; });
+    BOOST_REQUIRE_EQUAL(delivered, 1);
+
+    size_t matchingAnnouncements = 0;
+    size_t embeddedMappings = 0;
+    const auto syncName = SyncProtocolCodec::makeSyncName(group, SvsProtocolVersion::V3);
+    for (const auto& interest : producer.sentInterests) {
+      if (!syncName.isPrefixOf(interest.getName())) {
+        continue;
+      }
+      const auto envelope = SyncProtocolCodec::decode(interest, group, SvsProtocolVersion::V3);
+      if (envelope.stateVector.get(publisher, 100) != 1) {
+        continue;
+      }
+      ++matchingAnnouncements;
+      for (const auto& block : envelope.extensions) {
+        BOOST_REQUIRE_EQUAL(block.type(), ndn::svs::tlv::MappingData);
+        BOOST_CHECK_LE(block.size(), budget);
+        ++embeddedMappings;
+      }
+    }
+    BOOST_CHECK_GT(matchingAnnouncements, 0);
+    BOOST_CHECK_EQUAL(embeddedMappings > 0, budget > 1);
+  }
 }
 
 BOOST_AUTO_TEST_CASE(RemoteMappingFailureAndCancellation)
