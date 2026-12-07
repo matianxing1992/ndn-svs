@@ -24,6 +24,7 @@
 #include <ndn-cxx/util/random.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
 
+#include <atomic>
 #include <deque>
 #include <mutex>
 #include <optional>
@@ -137,6 +138,22 @@ public:
 
   /** @brief Override the delay of subsequent periodic Sync retransmissions. */
   void setPeriodicSyncTime(time::milliseconds interval, double jitter = 0.1);
+
+  struct SyncRejectionStats
+  {
+    uint64_t malformedEnvelope;
+    uint64_t signaturePolicy;
+    uint64_t vectorDecode;
+  };
+
+  /** @brief Count dropped malformed, rejected, and undecodable Sync Interests. */
+  SyncRejectionStats
+  getSyncRejectionStats() const noexcept
+  {
+    return {m_malformedEnvelopeRejects.load(std::memory_order_relaxed),
+            m_signaturePolicyRejects.load(std::memory_order_relaxed),
+            m_vectorDecodeRejects.load(std::memory_order_relaxed)};
+  }
 
   /**
    * @brief Update the seqNo of the local session
@@ -285,6 +302,9 @@ private:
 
   void decodeSyncInterest(const Interest& interest, Ticket ticket);
   void validateV2SyncInterest(const Interest& interest, uint64_t incomingFace, Ticket ticket);
+  static void recordSignatureRejection(SVSyncCore* core,
+                                       const std::weak_ptr<detail::Worker>& worker,
+                                       const Ticket& ticket);
   void onSyncInterestValidated(ReceivedSync received);
   void applySync(const VersionVector& vv, uint64_t incomingFace, Ticket ticket);
   void encodeSyncInterest(VersionVector snapshot, const Block& extra);
@@ -307,6 +327,9 @@ private:
   const UpdateCallback m_onUpdate;
   std::function<bool()> m_admitUpdate;
   std::function<void(std::vector<MissingDataInfo>, Ticket)> m_onWorkerUpdate;
+  std::atomic_uint64_t m_malformedEnvelopeRejects{0};
+  std::atomic_uint64_t m_signaturePolicyRejects{0};
+  std::atomic_uint64_t m_vectorDecodeRejects{0};
 
   // State
   VersionVector m_vv;

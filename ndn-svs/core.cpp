@@ -217,6 +217,7 @@ SVSyncCore::decodeSyncInterest(const Interest& interest, Ticket ticket)
     }
   }
   catch (const std::exception&) {
+    ++m_malformedEnvelopeRejects;
     return;
   }
 
@@ -233,11 +234,23 @@ SVSyncCore::decodeSyncInterest(const Interest& interest, Ticket ticket)
             }, ticket);
           }
         },
-        [ticket] (const Data&, const auto&) {});
+        [this, worker, ticket] (const Data&, const auto&) {
+          recordSignatureRejection(this, worker, ticket);
+        });
     }, ticket);
   }
   else {
     onSyncInterestValidated({std::move(data), incomingFace, std::move(ticket)});
+  }
+}
+
+void
+SVSyncCore::recordSignatureRejection(SVSyncCore* core,
+                                     const std::weak_ptr<detail::Worker>& worker,
+                                     const Ticket& ticket)
+{
+  if (auto owner = worker.lock()) {
+    owner->post([core] { ++core->m_signaturePolicyRejects; }, ticket);
   }
 }
 
@@ -249,6 +262,9 @@ SVSyncCore::validateV2SyncInterest(const Interest& interest, uint64_t incomingFa
     if (security::verifySignature(interest, m_v2HmacKeyChain->getTpm(),
                                   signer.getSignerName(), DigestAlgorithm::SHA256)) {
       onSyncInterestValidated({interest, incomingFace, std::move(ticket)});
+    }
+    else {
+      ++m_signaturePolicyRejects;
     }
   }
   else if (!m_securityOptions.validator ||
@@ -267,7 +283,9 @@ SVSyncCore::validateV2SyncInterest(const Interest& interest, uint64_t incomingFa
             }, ticket);
           }
         },
-        [ticket] (const Interest&, const auto&) {});
+        [this, worker, ticket] (const Interest&, const auto&) {
+          recordSignatureRejection(this, worker, ticket);
+        });
     }, ticket);
   }
 }
@@ -308,6 +326,7 @@ SVSyncCore::onSyncInterestValidated(ReceivedSync received)
     }
   }
   catch (const std::exception&) {
+    ++m_vectorDecodeRejects;
     return;
   }
 
