@@ -81,6 +81,8 @@ private:
   }
 
 public:
+  using SVSyncBase::getDataName;
+
   Name
   getDataName(const NodeID& nid, const BootstrapTime& bootstrapTime, const SeqNo& seqNo) override
   {

@@ -235,6 +235,10 @@ public:
                               const SubscriptionCallback& callback,
                               bool packets = false);
 
+  /** @brief Subscribe to matching data, or just its mapping when autofetch is false. */
+  uint32_t subscribeWithRegex(const Regex& regex, const SubscriptionCallback& callback,
+                              bool autofetch, bool packets);
+
   /**
    * @brief Subscribe to a data producer
    *
@@ -310,6 +314,7 @@ private:
     std::shared_ptr<Regex> regex;
     std::shared_ptr<std::atomic_bool> active = std::make_shared<std::atomic_bool>(true);
     bool catchUp = false;
+    bool autofetch = true;
 
     bool
     matches(const Name& name) const

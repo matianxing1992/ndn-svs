@@ -181,6 +181,12 @@ protected:
                            const BootstrapTime& bootstrapTime,
                            const SeqNo& seqNo) = 0;
 
+  /** @brief Get a Data name using this instance's current bootstrap epoch. */
+  Name getDataName(const NodeID& nid, const SeqNo& seqNo)
+  {
+    return getDataName(nid, m_core.getBootstrapTime(), seqNo);
+  }
+
 public:
   static inline const NodeID EMPTY_NODE_ID;
   static inline const std::shared_ptr<DataStore> DEFAULT_DATASTORE;

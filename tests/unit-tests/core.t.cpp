@@ -938,7 +938,7 @@ BOOST_AUTO_TEST_CASE(RegexSubscriptionsUseNamesAndExistingFetchPaths)
       SVSPubSub source("/group", "/node", producer, [] (const auto&) {}, options);
       options.bootstrapTime = 200;
       SVSPubSub target("/group", "/reader", consumer, [] (const auto&) {}, options);
-      size_t blobs = 0, packets = 0, prefixes = 0;
+      size_t blobs = 0, packets = 0, prefixes = 0, mappings = 0;
       const std::vector<uint8_t> payload(segmented ? 16000 : 3, 42);
       auto handle =
         target.subscribeWithRegex(Regex("^<app><camera-[0-9]+>$"), [&] (const auto& item) {
@@ -954,7 +954,13 @@ BOOST_AUTO_TEST_CASE(RegexSubscriptionsUseNamesAndExistingFetchPaths)
           BOOST_REQUIRE(item.packet.has_value());
           BOOST_CHECK(Name("/app/camera-1").isPrefixOf(item.packet->getName()));
         },
-        true);
+        true, true);
+      target.subscribeWithRegex(Regex("^<app><camera-[0-9]+>$"), [&] (const auto& item) {
+        ++mappings;
+        BOOST_CHECK_EQUAL(item.name, "/app/camera-1");
+        BOOST_CHECK(item.data.empty());
+        BOOST_CHECK(!item.packet);
+      }, false, false);
       target.subscribe("/app/camera-1", [&] (const auto&) { ++prefixes; });
       if (producerSubscription)
         target.subscribeToProducer("/node", [] (const auto&) {});
@@ -966,6 +972,7 @@ BOOST_AUTO_TEST_CASE(RegexSubscriptionsUseNamesAndExistingFetchPaths)
       BOOST_CHECK_EQUAL(blobs, 1);
       BOOST_CHECK_GE(packets, 1);
       BOOST_CHECK_EQUAL(prefixes, 1);
+      BOOST_CHECK_EQUAL(mappings, 1);
       const auto before = packets;
       target.unsubscribe(handle);
       target.unsubscribe(packetHandle);
@@ -975,6 +982,7 @@ BOOST_AUTO_TEST_CASE(RegexSubscriptionsUseNamesAndExistingFetchPaths)
       BOOST_CHECK_EQUAL(blobs, 1);
       BOOST_CHECK_EQUAL(packets, before);
       BOOST_CHECK_EQUAL(prefixes, 2);
+      BOOST_CHECK_EQUAL(mappings, 2);
     }
   }
 }

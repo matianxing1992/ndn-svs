@@ -538,10 +538,19 @@ SVSPubSub::subscribeWithRegex(const Regex& regex,
                               const SubscriptionCallback& callback,
                               bool packets)
 {
+  return subscribeWithRegex(regex, callback, true, packets);
+}
+
+uint32_t
+SVSPubSub::subscribeWithRegex(const Regex& regex, const SubscriptionCallback& callback,
+                              bool autofetch, bool packets)
+{
   return m_worker->call([&] {
     auto matcher = std::make_shared<Regex>(regex.getExpr());
     uint32_t handle = ++m_subscriptionCount;
-    m_prefixSubscriptions.push_back({handle, Name(), callback, packets, false, std::move(matcher)});
+    Subscription sub{handle, Name(), callback, packets, false, std::move(matcher)};
+    sub.autofetch = autofetch;
+    m_prefixSubscriptions.push_back(std::move(sub));
     return handle;
   });
 }
@@ -731,7 +740,9 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
   }
 
   if (!isCatchUp && !m_prefixSubscriptions.empty() &&
-      (subscriptions.empty() || m_opts.mappingFilter || m_opts.maxPubAge > 0_ms) &&
+      (subscriptions.empty() || m_opts.mappingFilter || m_opts.maxPubAge > 0_ms ||
+       std::any_of(m_prefixSubscriptions.begin(), m_prefixSubscriptions.end(),
+                   [] (const auto& sub) { return !sub.autofetch; })) &&
       pending.missingMappings.count(pending.next) == 0) {
     std::optional<MappingEntryPair> mapping;
     try {
@@ -764,8 +775,12 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
     }
     if (accepted && isRecent) {
       for (const auto& sub : m_prefixSubscriptions) {
-        if (sub.matches(mapping->first))
-          subscriptions.push_back(sub);
+        if (sub.matches(mapping->first)) {
+          if (sub.autofetch)
+            subscriptions.push_back(sub);
+          else
+            deliver(publication, mapping->first, {}, std::nullopt, {sub}, update.ticket);
+        }
       }
     }
   }
@@ -912,7 +927,7 @@ SVSPubSub::getSubscriptions(const PublicationKey& publication, const Name& name)
   // when a mapping filter or publication-age limit is configured.
   if (!m_fetches.at(publication).catchUpOnly && !m_opts.mappingFilter && m_opts.maxPubAge == 0_ms) {
     for (const auto& sub : m_prefixSubscriptions) {
-      if (sub.matches(name) &&
+      if (sub.autofetch && sub.matches(name) &&
           std::none_of(subscriptions.begin(), subscriptions.end(), [&] (const auto& queued) {
             return queued.id == sub.id;
           }))
