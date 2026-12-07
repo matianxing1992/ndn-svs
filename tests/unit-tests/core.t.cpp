@@ -705,7 +705,38 @@ BOOST_AUTO_TEST_CASE(MappingDataUsesV3WireFormat)
 
 BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
 {
-  for (const size_t budget : {1, 4096}) {
+  class Verifier : public BaseValidator
+  {
+  public:
+    Verifier(security::pib::Key key, Name reject)
+      : m_key(std::move(key)), m_reject(std::move(reject))
+    {
+    }
+
+    void
+    validate(const Data& data, const security::DataValidationSuccessCallback& success,
+             const security::DataValidationFailureCallback& failure) override
+    {
+      if (!m_reject.empty() && data.getName() == m_reject) {
+        m_reject.clear();
+        failure(data, security::ValidationError::INVALID_SIGNATURE);
+      }
+      else if (security::verifySignature(data, m_key)) {
+        success(data);
+      }
+      else {
+        failure(data, security::ValidationError::INVALID_SIGNATURE);
+      }
+    }
+
+  private:
+    security::pib::Key m_key;
+    Name m_reject;
+  };
+  enum class Case { SmallBudget, Inline, InlineRejected, Large };
+  for (const auto scenario : {Case::SmallBudget, Case::Inline, Case::InlineRejected, Case::Large}) {
+    const size_t budget = scenario == Case::SmallBudget ? 1 : 4096;
+    const Buffer payload(scenario == Case::Large ? 2048 : 1, 42);
     boost::asio::io_context io;
     DummyClientFace::Options faceOptions;
     faceOptions.enableRegistrationReply = true;
@@ -717,23 +748,38 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
     options.bootstrapTime = 100;
     options.useMappingPiggyback = true;
     options.maxApplicationParametersSize = budget;
-    SVSPubSub source(group, publisher, producer, [] (const auto&) {}, options);
+    KeyChain keys("pib-memory:", "tpm-memory:");
+    const auto signer = keys.createIdentity("/mapping-budget/signer");
+    SecurityOptions security(keys);
+    security.dataSigner->signingInfo = security::signingByIdentity(signer);
+    security.pubSigner->signingInfo = security::signingByIdentity(signer);
+    SVSPubSub source(group, publisher, producer, [] (const auto&) {}, options, security);
+    const auto publicationName = source.getSVSync().getDataName(publisher, 100, 1);
+    security.validator = std::make_shared<Verifier>(
+      signer.getDefaultKey(), scenario == Case::InlineRejected ? publicationName : Name());
+    security.encapsulatedDataValidator = security.validator;
     options.bootstrapTime = 200;
-    SVSPubSub target(group, "/reader", consumer, [] (const auto&) {}, options);
+    SVSPubSub target(group, "/reader", consumer, [] (const auto&) {}, options, security);
     size_t delivered = 0;
     target.subscribe("/app", [&] (const auto& item) {
       ++delivered;
       BOOST_CHECK_EQUAL(item.name, "/app/item");
       BOOST_CHECK_EQUAL(item.seqNo, 1);
-      BOOST_REQUIRE_EQUAL(item.data.size(), 1);
-      BOOST_CHECK_EQUAL(item.data.front(), 42);
+      BOOST_CHECK_EQUAL_COLLECTIONS(item.data.begin(), item.data.end(),
+                                    payload.begin(), payload.end());
     });
-    BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{42}), 1);
+    BOOST_REQUIRE_EQUAL(source.publish("/app/item", payload), 1);
     runIoUntil(consumer, [&] { return delivered == 1; });
     BOOST_REQUIRE_EQUAL(delivered, 1);
+    const auto fetchedByName = std::any_of(consumer.sentInterests.begin(),
+      consumer.sentInterests.end(), [&] (const Interest& interest) {
+        return interest.getName() == publicationName;
+      });
+    BOOST_CHECK_EQUAL(fetchedByName, scenario != Case::Inline);
 
     size_t matchingAnnouncements = 0;
     size_t embeddedMappings = 0;
+    size_t inlinePackets = 0;
     const auto syncName = SyncProtocolCodec::makeSyncName(group, SvsProtocolVersion::V3);
     for (const auto& interest : producer.sentInterests) {
       if (!syncName.isPrefixOf(interest.getName())) {
@@ -748,10 +794,17 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
         BOOST_REQUIRE_EQUAL(block.type(), ndn::svs::tlv::MappingData);
         BOOST_CHECK_LE(block.size(), budget);
         ++embeddedMappings;
+        const MappingList mappings(block);
+        for (const auto& [seq, mapping] : mappings.pairs) {
+          inlinePackets += std::count_if(mapping.second.begin(), mapping.second.end(),
+            [](const Block& item) { return item.type() == ndn::svs::tlv::InlinePublication; });
+        }
       }
     }
     BOOST_CHECK_GT(matchingAnnouncements, 0);
     BOOST_CHECK_EQUAL(embeddedMappings > 0, budget > 1);
+    BOOST_CHECK_EQUAL(inlinePackets > 0,
+                      scenario == Case::Inline || scenario == Case::InlineRejected);
   }
 }
 

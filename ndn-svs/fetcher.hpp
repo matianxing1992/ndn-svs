@@ -59,7 +59,8 @@ private:
   void submit(const Interest& interest, const DataCallback& afterSatisfied,
               const NackCallback& afterNacked, const TimeoutCallback& afterTimeout,
               int nRetries, const ndn::security::DataValidationFailureCallback& afterValidationFailed,
-              bool onWorker, Ticket ticket = {}, Scope scope = 0);
+              bool onWorker, Ticket ticket = {}, Scope scope = 0,
+              std::shared_ptr<const Data> inlineData = {});
   void cancel(Scope scope);
   void push(QueuedInterest request);
   void processQueue();
@@ -93,6 +94,7 @@ private:
     bool onWorker;
     Ticket ticket;
     Scope scope;
+    std::shared_ptr<const Data> inlineData;
   };
 
   // Worker-owned attempts and window accounting.

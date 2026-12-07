@@ -15,6 +15,7 @@
  */
 
 #include "svspubsub.hpp"
+#include "tlv.hpp"
 #include "worker.hpp"
 
 #include <ndn-cxx/security/certificate-fetcher-offline.hpp>
@@ -484,7 +485,8 @@ SVSPubSub::commitPublication(const NodeID& nid, SeqNo seqNo, const Name& name,
                              const std::shared_ptr<const void>& ticket)
 {
   const auto bootstrap = m_svsync.getCore().getBootstrapTime();
-  insertMapping(nid, bootstrap, seqNo, name, std::move(mappingBlocks), ticket);
+  insertMapping(nid, bootstrap, seqNo, name, std::move(mappingBlocks),
+                packets.size() == 1 ? packets.front() : nullptr, ticket);
   m_svsync.registerDataPrefix(nid, m_svsync.getDataName(nid, bootstrap, 1), ticket);
   for (const auto& packet : packets)
     m_svsync.getDataStore().insert(*packet);
@@ -499,10 +501,13 @@ SVSPubSub::insertMapping(const NodeID& nid,
                          SeqNo seqNo,
                          const Name& name,
                          std::vector<Block> additional,
+                         const std::shared_ptr<const Data>& outer,
                          const std::shared_ptr<const void>& ticket)
 {
-  // additional is a copy deliberately
-  // this way we can add well-known mappings to the list
+  // This block belongs to the Sync transport and is never ordinary mapping metadata.
+  additional.erase(std::remove_if(additional.begin(), additional.end(), [](const Block& block) {
+    return block.type() == tlv::InlinePublication;
+  }), additional.end());
 
   // add timestamp block
   if (m_opts.useTimestamp) {
@@ -519,7 +524,15 @@ SVSPubSub::insertMapping(const NodeID& nid,
   if (m_opts.useMappingPiggyback && (m_notificationMappingList.nodeId == EMPTY_NAME ||
                                      m_notificationMappingList.nodeId == nid)) {
     m_notificationMappingList.nodeId = nid;
-    m_notificationMappingList.pairs.push_back({ seqNo, entry });
+    if (outer && !outer->getFinalBlock() &&
+        m_notificationMappingList.pairs.size() < MAX_INLINE_PUBLICATIONS &&
+        outer->wireEncode().size() <= MAX_INLINE_PUBLICATION_BYTES) {
+      Block inlinePublication(tlv::InlinePublication);
+      inlinePublication.push_back(outer->wireEncode());
+      inlinePublication.encode();
+      entry.second.push_back(std::move(inlinePublication));
+    }
+    m_notificationMappingList.pairs.push_back({seqNo, std::move(entry)});
   }
 }
 
@@ -761,7 +774,7 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
     bool isRecent = true;
     if (m_opts.maxPubAge > 0_ms) {
       for (const auto& block : mapping->second) {
-        if (block.type() == tlv::TimestampNameComponent) {
+        if (block.type() == ndn::tlv::TimestampNameComponent) {
           try {
             const auto pubTime = Name::Component(block).toTimestamp();
             isRecent = time::system_clock::now() - pubTime <= m_opts.maxPubAge;
@@ -938,7 +951,8 @@ SVSPubSub::getSubscriptions(const PublicationKey& publication, const Name& name)
 }
 
 void
-SVSPubSub::fetchPublication(const PublicationKey& publication, int retries, int validationRetries)
+SVSPubSub::fetchPublication(const PublicationKey& publication, int retries, int validationRetries,
+                            bool allowInline)
 {
   auto& fetch = m_fetches.at(publication);
   const auto generation = fetch.generation = ++m_fetchGeneration;
@@ -950,10 +964,15 @@ SVSPubSub::fetchPublication(const PublicationKey& publication, int retries, int 
   auto onTimeout = [this, publication, generation, retries, validationRetries] (const Interest&) {
     retryPublicationFetch(publication, generation, retries, validationRetries);
   };
+  auto inlinePublication = m_inlinePublications.extract(publication);
+  auto hint = allowInline && !inlinePublication.empty() ?
+                std::move(inlinePublication.mapped()) : nullptr;
   m_svsync.fetchData(node, epoch, seq,
-    [this, publication, generation, retries, validationRetries] (const Data& data) {
-      onSyncData(data, publication, generation, retries, validationRetries);
-    }, onValidationFailure, onTimeout, retries, fetch.ticket, m_subscriptionScope);
+    [this, publication, generation, retries, validationRetries,
+     usedInline = bool(hint)] (const Data& data) {
+      onSyncData(data, publication, generation, retries, validationRetries, usedInline);
+    }, onValidationFailure, onTimeout, retries, fetch.ticket, m_subscriptionScope,
+    std::move(hint));
 }
 
 void
@@ -988,7 +1007,7 @@ SVSPubSub::isCurrent(const PublicationKey& publication, uint64_t generation) con
 
 void
 SVSPubSub::onSyncData(const Data& firstData, const PublicationKey& publication, uint64_t generation,
-                      int retries, int validationRetries)
+                      int retries, int validationRetries, bool usedInline)
 {
   if (!isCurrent(publication, generation))
     return;
@@ -1038,11 +1057,16 @@ SVSPubSub::onSyncData(const Data& firstData, const PublicationKey& publication, 
     }
 
     m_worker->onFace([this, worker = m_worker, validator = m_securityOptions.encapsulatedDataValidator,
-                     innerData, accept, publication, generation, retries, validationRetries, ticket] {
-      auto reject = [this, worker, publication, generation, retries, validationRetries, ticket] {
-        worker->post([this, publication, generation, retries, validationRetries, ticket] {
+                     innerData, accept, publication, generation, retries, validationRetries, usedInline, ticket] {
+      auto reject = [this, worker, publication, generation, retries, validationRetries,
+                     usedInline, ticket] {
+        worker->post([this, publication, generation, retries, validationRetries, usedInline, ticket] {
           if (!isCurrent(publication, generation))
             return;
+          if (usedInline) {
+            fetchPublication(publication, retries, validationRetries, false);
+            return;
+          }
           if (validationRetries <= 0) {
             failFetch(publication);
             return;
@@ -1308,7 +1332,15 @@ SVSPubSub::onGetExtraData(const VersionVector& vv)
   if (pending.empty())
     m_notificationMappingList.nodeId = EMPTY_NAME;
   auto block = copy.encode();
-  // Mappings omitted here can still be fetched by their own names.
+  if (block.size() <= m_opts.maxApplicationParametersSize)
+    return block;
+  for (auto& [seq, mapping] : copy.pairs) {
+    auto& metadata = mapping.second;
+    metadata.erase(std::remove_if(metadata.begin(), metadata.end(), [](const Block& item) {
+      return item.type() == tlv::InlinePublication;
+    }), metadata.end());
+  }
+  block = copy.encode();
   return block.size() <= m_opts.maxApplicationParametersSize ? std::move(block) : Block{};
 }
 
@@ -1324,9 +1356,36 @@ SVSPubSub::onRecvExtraData(const Block& block, const VersionVector& vv)
     if (node == vv.end() || node->second.size() != 1)
       return;
     const auto& [bootstrapTime, high] = *node->second.begin();
-    for (const auto& [seq, mapping] : list.pairs) {
-      if (seq <= high)
-        m_mappingProvider.insertMapping(list.nodeId, bootstrapTime, seq, mapping);
+    for (auto& [seq, mapping] : list.pairs) {
+      if (seq == 0 || seq > high)
+        continue;
+      auto& metadata = mapping.second;
+      for (const auto& item : metadata) {
+        if (item.type() != tlv::InlinePublication || !m_securityOptions.validator ||
+            item.value_size() > MAX_INLINE_PUBLICATION_BYTES)
+          continue;
+        try {
+          auto outer = std::make_shared<Data>(item.blockFromValue());
+          if (outer->getName() != m_svsync.getDataName(list.nodeId, bootstrapTime, seq) ||
+              outer->getFinalBlock() || outer->getContentType() != ndn::tlv::Data)
+            continue;
+          const Data inner(outer->getContent().blockFromValue());
+          if (inner.getName() != mapping.first || inner.getFinalBlock())
+            continue;
+          if (m_inlinePublications.size() >= MAX_INLINE_PUBLICATIONS)
+            m_inlinePublications.erase(m_inlinePublications.begin());
+          m_inlinePublications.insert_or_assign({list.nodeId, bootstrapTime, seq},
+                                               std::move(outer));
+          break;
+        }
+        catch (const std::exception&) {
+          // The ordinary named fetch remains available.
+        }
+      }
+      metadata.erase(std::remove_if(metadata.begin(), metadata.end(), [](const Block& item) {
+        return item.type() == tlv::InlinePublication;
+      }), metadata.end());
+      m_mappingProvider.insertMapping(list.nodeId, bootstrapTime, seq, mapping);
     }
   } catch (const std::exception&) {
   }

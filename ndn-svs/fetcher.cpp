@@ -57,13 +57,13 @@ void
 Fetcher::submit(const Interest& interest, const DataCallback& afterSatisfied,
                 const NackCallback& afterNacked, const TimeoutCallback& afterTimeout, int nRetries,
                 const ndn::security::DataValidationFailureCallback& afterValidationFailed,
-                bool onWorker, Ticket ticket, Scope scope)
+                bool onWorker, Ticket ticket, Scope scope, std::shared_ptr<const Data> inlineData)
 {
   if (!ticket)
     ticket = m_worker->require();
   QueuedInterest request{0, interest, afterSatisfied, afterNacked, afterTimeout, nRetries,
                          m_securityOptions.nRetriesOnValidationFail, afterValidationFailed,
-                         onWorker, ticket, scope};
+                         onWorker, ticket, scope, std::move(inlineData)};
   if (m_worker->isCurrent()) {
     push(std::move(request));
   }
@@ -85,6 +85,7 @@ Fetcher::push(QueuedInterest request)
 void
 Fetcher::retry(QueuedInterest request)
 {
+  request.inlineData.reset();
   request.interest.refreshNonce();
   push(std::move(request));
 }
@@ -157,6 +158,10 @@ void
 Fetcher::expressOnFace(const Attempt& attempt)
 try
 {
+  if (attempt->inlineData) {
+    validateOnFace(attempt, attempt->interest, *attempt->inlineData);
+    return;
+  }
   const std::weak_ptr<int> lifetime = m_lifetime;
   const std::weak_ptr pendingAttempt = attempt;
   auto pending = m_face.expressInterest(
@@ -248,6 +253,11 @@ try
         owner->post([this, attempt, rejected, error] {
           if (m_validatingAttempts.count(attempt->id) == 0)
             return;
+          if (attempt->inlineData) {
+            m_validatingAttempts.erase(attempt->id);
+            retry(*attempt);
+            return;
+          }
           if (attempt->nRetriesOnValidationFail <= 0) {
             m_validatingAttempts.erase(attempt->id);
             if (attempt->afterValidationFailed) {
@@ -283,7 +293,12 @@ try
 catch (const std::exception& error) {
   ValidationError failure(security::ValidationError::POLICY_ERROR, error.what());
   m_worker->post([this, attempt, data, failure] {
-    if (m_validatingAttempts.erase(attempt->id) != 0 && attempt->afterValidationFailed) {
+    if (m_validatingAttempts.erase(attempt->id) == 0)
+      return;
+    if (attempt->inlineData) {
+      retry(*attempt);
+    }
+    else if (attempt->afterValidationFailed) {
       dispatch(attempt, [attempt, data, failure] {
         attempt->afterValidationFailed(data, failure);
       });

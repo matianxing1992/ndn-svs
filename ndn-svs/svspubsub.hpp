@@ -90,7 +90,8 @@ struct SVSPubSubOptions
   /**
    * @brief Include mappings in signed State Vector Data.
    *
-   * MappingData is appended after StateVector. Disabled by default.
+   * MappingData is appended after StateVector. Small signed publications may
+   * be carried in it within the same budget. Disabled by default.
    */
   bool useMappingPiggyback = false;
 
@@ -405,6 +406,7 @@ private:
                      SeqNo seqNo,
                      const Name& name,
                      std::vector<Block> additional,
+                     const std::shared_ptr<const Data>& outer,
                      const std::shared_ptr<const void>& ticket);
 
   SeqNo prepareAndPublish(const Name& name, span<const uint8_t> value, const Name& nodePrefix,
@@ -424,11 +426,12 @@ private:
                          const std::shared_ptr<const Data>& unsolicited,
                          const std::shared_ptr<const void>& ticket);
 
-  void fetchPublication(const PublicationKey& publication, int retries, int validationRetries);
+  void fetchPublication(const PublicationKey& publication, int retries, int validationRetries,
+                        bool allowInline = true);
   void retryPublicationFetch(const PublicationKey& publication, uint64_t generation,
                              int innerRetries, int validationRetries);
   void onSyncData(const Data& data, const PublicationKey& publication,
-                  uint64_t generation, int retries, int validationRetries);
+                  uint64_t generation, int retries, int validationRetries, bool usedInline = false);
   void startSegments(const PublicationKey& publication, uint64_t generation,
                      const Data& firstData, const Name& innerName,
                      int retries, int validationRetries, const Ticket& ticket);
@@ -477,6 +480,9 @@ private:
 
   // MappingList to be sent in the next update with sync interest
   MappingList m_notificationMappingList;
+  static constexpr size_t MAX_INLINE_PUBLICATION_BYTES = 1600;
+  static constexpr size_t MAX_INLINE_PUBLICATIONS = 64;
+  std::map<PublicationKey, std::shared_ptr<const Data>> m_inlinePublications;
 
   uint32_t m_subscriptionCount = 0;
   std::vector<Subscription> m_producerSubscriptions;
