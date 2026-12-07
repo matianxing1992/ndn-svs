@@ -25,12 +25,14 @@ enum : uint32_t
 {
   StateVector = 201,
   StateVectorEntry = 202,
+  SeqNoV2 = 204,
   MappingSeqNo = 204,
   MappingData = 205,
   MappingEntry = 206,
   SeqNoEntry = 210,
   BootstrapTime = 212,
   SeqNo = 214,
+  RepairData = 216,
 };
 
 } // namespace ndn::svs::tlv

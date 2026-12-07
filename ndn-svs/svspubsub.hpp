@@ -91,6 +91,9 @@ struct SVSPubSubOptions
    * MappingData is appended after StateVector. Disabled by default.
    */
   bool useMappingPiggyback = false;
+
+  /** @brief Sync wire version and timing. This can override the legacy bootstrapTime. */
+  SyncProtocolOptions syncProtocol;
 };
 
 /**
@@ -211,6 +214,19 @@ public:
                                bool prefetch = false,
                                bool packets = false);
 
+  /** @brief Subscribe and fetch a bounded suffix already observed through Sync.
+   *
+   * The count limit applies across matching producer sessions and is capped at 4096.
+   * Age is measured from when the Sync update was observed. Zero count or nonpositive age
+   * disables catch-up.
+   */
+  uint32_t subscribeToProducerWithCatchUp(const Name& nodePrefix,
+                                          const SubscriptionCallback& callback,
+                                          size_t maxKnownPublications,
+                                          time::milliseconds catchUpAge = 1_s,
+                                          bool prefetch = false,
+                                          bool packets = false);
+
   /**
    * @brief Unsubscribe from a stream using a handle
    *
@@ -241,6 +257,12 @@ public:
     return m_svsync;
   }
 
+  const ResolvedSyncProtocolOptions&
+  getSyncProtocolOptions()
+  {
+    return m_svsync.getCore().getProtocolOptions();
+  }
+
 private:
   struct Subscription
   {
@@ -251,6 +273,7 @@ private:
     bool prefetch;
     std::shared_ptr<Regex> regex;
     std::shared_ptr<std::atomic_bool> active = std::make_shared<std::atomic_bool>(true);
+    bool catchUp = false;
 
     bool
     matches(const Name& name) const
@@ -283,6 +306,14 @@ private:
     Ticket ticket;
     std::vector<PendingRange> ranges;
     size_t remaining;
+    uint32_t lastLiveSubscriber = 0;
+    uint32_t catchUpSubscriber = 0;
+  };
+
+  struct RecentProducerUpdate
+  {
+    MissingDataInfo range;
+    time::steady_clock::time_point observedAt;
   };
 
   struct Fetch
@@ -292,6 +323,7 @@ private:
     uint64_t generation = 0;
     std::set<std::pair<uint32_t, uint64_t>> delivered;
     bool hasFaceWork = false;
+    bool catchUpOnly = false;
   };
 
   std::vector<Subscription> getSubscriptions(const PublicationKey& publication, const Name& name);
@@ -378,6 +410,8 @@ private:
   std::vector<Subscription> m_prefixSubscriptions;
 
   std::deque<PendingUpdate> m_updates;
+  static constexpr size_t MAX_RECENT_PRODUCER_UPDATES = 4096;
+  std::deque<RecentProducerUpdate> m_recentProducerUpdates;
   Fetcher::Scope m_subscriptionScope = 1;
   size_t m_mappingQueries = 0;
   bool m_updateScheduled = false;

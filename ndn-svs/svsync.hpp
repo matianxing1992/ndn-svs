@@ -44,12 +44,29 @@ public:
   {
   }
 
+  SVSync(const Name& syncPrefix, const Name& nodePrefix, ndn::Face& face,
+         const UpdateCallback& updateCallback, const SecurityOptions& securityOptions,
+         std::shared_ptr<DataStore> dataStore, const SyncProtocolOptions& protocolOptions)
+    : SVSync(syncPrefix, nodePrefix, face, updateCallback, securityOptions,
+             std::move(dataStore), protocolOptions, nullptr)
+  {
+  }
+
 private:
   friend class SVSPubSub;
 
   SVSync(const Name& syncPrefix, const Name& nodePrefix, ndn::Face& face,
          const UpdateCallback& updateCallback, const SecurityOptions& securityOptions,
          std::shared_ptr<DataStore> dataStore, std::optional<BootstrapTime> bootstrapTime,
+         const std::shared_ptr<detail::Worker>& worker)
+    : SVSync(syncPrefix, nodePrefix, face, updateCallback, securityOptions, std::move(dataStore),
+             SyncProtocolOptions{SvsProtocolVersion::V3, bootstrapTime, {}, {}, {}}, worker)
+  {
+  }
+
+  SVSync(const Name& syncPrefix, const Name& nodePrefix, ndn::Face& face,
+         const UpdateCallback& updateCallback, const SecurityOptions& securityOptions,
+         std::shared_ptr<DataStore> dataStore, const SyncProtocolOptions& protocolOptions,
          const std::shared_ptr<detail::Worker>& worker)
     : SVSyncBase(syncPrefix,
                  Name(nodePrefix).append(syncPrefix),
@@ -58,7 +75,7 @@ private:
                  updateCallback,
                  securityOptions,
                  std::move(dataStore),
-                 bootstrapTime,
+                 protocolOptions,
                  worker)
   {
   }
@@ -67,10 +84,11 @@ public:
   Name
   getDataName(const NodeID& nid, const BootstrapTime& bootstrapTime, const SeqNo& seqNo) override
   {
-    return Name(nid)
-      .append(m_syncPrefix)
-      .append(name::Component::fromNumber(bootstrapTime, ndn::tlv::TimestampNameComponent))
-      .appendSequenceNumber(seqNo);
+    auto name = Name(nid).append(m_syncPrefix);
+    if (getCore().getProtocolOptions().version == SvsProtocolVersion::V3) {
+      name.append(name::Component::fromNumber(bootstrapTime, ndn::tlv::TimestampNameComponent));
+    }
+    return name.appendSequenceNumber(seqNo);
   }
 };
 

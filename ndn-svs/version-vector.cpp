@@ -15,6 +15,8 @@
  */
 
 #include "version-vector.hpp"
+
+#include <algorithm>
 #include "tlv.hpp"
 
 namespace ndn::svs {
@@ -76,6 +78,35 @@ VersionVector::VersionVector(const ndn::Block& block)
   }
 }
 
+VersionVector
+VersionVector::decodeV2(const ndn::Block& block)
+{
+  if (block.type() != tlv::StateVector) {
+    NDN_THROW(ndn::tlv::Error("StateVector", block.type()));
+  }
+
+  VersionVector vector;
+  block.parse();
+  for (const auto& entry : block.elements()) {
+    if (entry.type() != tlv::StateVectorEntry) {
+      NDN_THROW(ndn::tlv::Error("StateVectorEntry", entry.type()));
+    }
+    entry.parse();
+    const auto& elements = entry.elements();
+    if (elements.size() != 2 || elements.at(0).type() != ndn::tlv::Name ||
+        elements.at(1).type() != tlv::SeqNoV2) {
+      NDN_THROW(ndn::tlv::Error("SVS V2 StateVectorEntry", entry.type()));
+    }
+    const auto seqNo = ndn::encoding::readNonNegativeInteger(elements.at(1));
+    if (seqNo == 0) {
+      NDN_THROW(Error("State vector sequence number must be positive"));
+    }
+    // V2 has no epoch field. Internally, epoch zero is its isolated sentinel.
+    vector.set(NodeID(elements.at(0)), 0, seqNo);
+  }
+  return vector;
+}
+
 ndn::Block
 VersionVector::encode() const
 {
@@ -99,6 +130,31 @@ VersionVector::encode() const
     // NodeID (Name)
     entryLength += ndn::encoding::prependBlock(enc, it->first.wireEncode());
 
+    totalLength += enc.prependVarNumber(entryLength);
+    totalLength += enc.prependVarNumber(tlv::StateVectorEntry);
+    totalLength += entryLength;
+  }
+
+  enc.prependVarNumber(totalLength);
+  enc.prependVarNumber(tlv::StateVector);
+  return enc.block();
+}
+
+ndn::Block
+VersionVector::encodeV2() const
+{
+  ndn::encoding::EncodingBuffer enc;
+  size_t totalLength = 0;
+
+  for (auto it = m_map.rbegin(); it != m_map.rend(); ++it) {
+    if (it->second.empty())
+      continue;
+    const auto latest = std::max_element(it->second.begin(), it->second.end(),
+      [] (const auto& a, const auto& b) { return a.second < b.second; });
+    size_t entryLength = 0;
+    entryLength += ndn::encoding::prependNonNegativeIntegerBlock(enc, tlv::SeqNoV2,
+                                                                  latest->second);
+    entryLength += ndn::encoding::prependBlock(enc, it->first.wireEncode());
     totalLength += enc.prependVarNumber(entryLength);
     totalLength += enc.prependVarNumber(tlv::StateVectorEntry);
     totalLength += entryLength;

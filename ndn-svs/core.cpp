@@ -23,7 +23,10 @@
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <utility>
 
 #include <boost/asio/io_context.hpp>
@@ -36,6 +39,15 @@ getCurrentBootstrapTime()
 {
   const auto now = time::toUnixTimestamp<time::seconds>(time::system_clock::now());
   return static_cast<BootstrapTime>(now.count());
+}
+
+static std::uniform_int_distribution<>
+makeRetxDistribution(time::milliseconds interval, double jitter)
+{
+  const double upperBound = std::numeric_limits<int>::max();
+  const auto lower = std::clamp(interval.count() * (1.0 - jitter), 1.0, upperBound);
+  const auto upper = std::clamp(interval.count() * (1.0 + jitter), lower, upperBound);
+  return std::uniform_int_distribution<>(std::lround(lower), std::lround(upper));
 }
 
 SVSyncCore::SVSyncCore(ndn::Face& face,
@@ -55,26 +67,42 @@ SVSyncCore::SVSyncCore(ndn::Face& face,
                        const NodeID& nid,
                        std::optional<BootstrapTime> bootstrapTime,
                        const std::shared_ptr<detail::Worker>& worker)
+  : SVSyncCore(face, syncPrefix, onUpdate, securityOptions, nid,
+               SyncProtocolOptions{SvsProtocolVersion::V3, bootstrapTime, {}, {}, {}}, worker)
+{
+}
+
+SVSyncCore::SVSyncCore(ndn::Face& face,
+                       const Name& syncPrefix,
+                       const UpdateCallback& onUpdate,
+                       const SecurityOptions& securityOptions,
+                       const NodeID& nid,
+                       const SyncProtocolOptions& protocolOptions,
+                       const std::shared_ptr<detail::Worker>& worker)
   : m_worker(worker ? worker : std::make_shared<detail::Worker>(face.getIoContext()))
   , m_ownsWorker(!worker)
   , m_timerTicket(m_worker->reserve())
   , m_face(face)
-  , m_syncPrefix(Name(syncPrefix).appendVersion(3))
+  , m_protocolOptions(protocolOptions.resolve())
+  , m_syncPrefix(SyncProtocolCodec::makeSyncName(syncPrefix, m_protocolOptions.version))
   , m_securityOptions(securityOptions)
   , m_id(nid)
-  , m_bootstrapTime(bootstrapTime.value_or(getCurrentBootstrapTime()))
+  , m_bootstrapTime(m_protocolOptions.version == SvsProtocolVersion::V2 ? 0 :
+                    m_protocolOptions.bootstrapTime.value_or(getCurrentBootstrapTime()))
   , m_onUpdate(onUpdate)
-  , m_maxSuppressionTime(200_ms)
-  , m_periodicSyncTime(30_s)
-  , m_periodicSyncJitter(0.1)
-  , m_retxDist(m_periodicSyncTime.count() * (1.0 - m_periodicSyncJitter),
-               m_periodicSyncTime.count() * (1.0 + m_periodicSyncJitter))
+  , m_maxSuppressionTime(m_protocolOptions.suppressionPeriod)
+  , m_periodicSyncTime(m_protocolOptions.periodicTimeout)
+  , m_periodicSyncJitter(m_protocolOptions.periodicJitter)
+  , m_retxDist(makeRetxDistribution(m_periodicSyncTime, m_periodicSyncJitter))
   , m_intrReplyDist(0, m_maxSuppressionTime.count())
   , m_scheduler(m_face.getIoContext())
 {
-  const auto futureTolerance = time::duration_cast<time::seconds>(time::hours(24)).count();
-  if (m_bootstrapTime > getCurrentBootstrapTime() + futureTolerance) {
-    NDN_THROW(std::invalid_argument("bootstrap time is more than 24 hours in the future"));
+  const auto& signer = m_securityOptions.interestSigner;
+  if (m_protocolOptions.version == SvsProtocolVersion::V2 &&
+      signer->signingInfo.getSignerType() == security::SigningInfo::SIGNER_TYPE_HMAC) {
+    m_v2HmacKeyChain.emplace("pib-memory:", "tpm-memory:");
+    if (auto key = signer->signingInfo.getHmacKey())
+      m_v2HmacKeyChain->importPrivateKey(signer->signingInfo.getSignerName(), std::move(key));
   }
   // Register the versioned Sync Interest prefix.
   const std::weak_ptr<int> lifetime = m_lifetime;
@@ -108,6 +136,18 @@ SVSyncCore::~SVSyncCore()
   if (m_ownsWorker)
     m_worker->close();
   m_lifetime.reset();
+}
+
+void
+SVSyncCore::setPeriodicSyncTime(time::milliseconds interval, double jitter)
+{
+  if (!std::isfinite(jitter))
+    NDN_THROW(std::invalid_argument("SVS periodic jitter must be finite"));
+  m_worker->call([this, interval, jitter] {
+    m_periodicSyncTime = std::max(interval, 1_ms);
+    m_periodicSyncJitter = std::clamp(jitter, 0.0, 1.0);
+    m_retxDist = makeRetxDistribution(m_periodicSyncTime, m_periodicSyncJitter);
+  });
 }
 
 static inline int
@@ -147,6 +187,8 @@ SVSyncCore::onSyncInterest(const Interest& interest)
 void
 SVSyncCore::decodeSyncInterest(const Interest& interest, Ticket ticket)
 {
+  const auto tag = interest.getTag<ndn::lp::IncomingFaceIdTag>();
+  const uint64_t incomingFace = tag ? *tag : 0;
   Data data;
   try {
     const auto& name = interest.getName();
@@ -157,6 +199,10 @@ SVSyncCore::decodeSyncInterest(const Interest& interest, Ticket ticket)
       hasValidName && interest.hasApplicationParameters() && interest.isParametersDigestValid();
     if (!hasValidName || !hasValidParameters) {
       NDN_THROW(Error("invalid Sync Interest name or parameters digest"));
+    }
+    if (m_protocolOptions.version == SvsProtocolVersion::V2) {
+      validateV2SyncInterest(interest, incomingFace, std::move(ticket));
+      return;
     }
     auto params = interest.getApplicationParameters();
     params.parse();
@@ -174,14 +220,6 @@ SVSyncCore::decodeSyncInterest(const Interest& interest, Ticket ticket)
     return;
   }
 
-  // Get incoming face (this is needed by NLSR)
-  uint64_t incomingFace = 0;
-  {
-    auto tag = interest.getTag<ndn::lp::IncomingFaceIdTag>();
-    if (tag) {
-      incomingFace = tag->get();
-    }
-  }
   if (m_securityOptions.validator) {
     m_worker->onFace([this, worker = std::weak_ptr(m_worker),
                       validator = m_securityOptions.validator,
@@ -204,6 +242,37 @@ SVSyncCore::decodeSyncInterest(const Interest& interest, Ticket ticket)
 }
 
 void
+SVSyncCore::validateV2SyncInterest(const Interest& interest, uint64_t incomingFace, Ticket ticket)
+{
+  const auto& signer = m_securityOptions.interestSigner->signingInfo;
+  if (m_v2HmacKeyChain) {
+    if (security::verifySignature(interest, m_v2HmacKeyChain->getTpm(),
+                                  signer.getSignerName(), DigestAlgorithm::SHA256)) {
+      onSyncInterestValidated({interest, incomingFace, std::move(ticket)});
+    }
+  }
+  else if (!m_securityOptions.validator ||
+           signer.getSignerType() == security::SigningInfo::SIGNER_TYPE_NULL) {
+    onSyncInterestValidated({interest, incomingFace, std::move(ticket)});
+  }
+  else {
+    m_worker->onFace([this, worker = std::weak_ptr(m_worker),
+                      validator = m_securityOptions.validator, interest, incomingFace, ticket] {
+      validator->validate(
+        interest,
+        [this, worker, incomingFace, ticket] (const Interest& validated) {
+          if (auto owner = worker.lock()) {
+            owner->post([this, received = ReceivedSync{validated, incomingFace, ticket}]() mutable {
+              onSyncInterestValidated(std::move(received));
+            }, ticket);
+          }
+        },
+        [ticket] (const Interest&, const auto&) {});
+    }, ticket);
+  }
+}
+
+void
 SVSyncCore::onSyncInterestValidated(ReceivedSync received)
 {
   if (m_waitingForRecvExtra) {
@@ -213,26 +282,41 @@ SVSyncCore::onSyncInterestValidated(ReceivedSync received)
   std::shared_ptr<VersionVector> vvOther;
   Block extra;
   try {
-    auto content = received.data.getContent();
-    content.parse();
-    const auto& elements = content.elements();
-    const bool hasStateVector = !elements.empty() && elements.front().type() == tlv::StateVector;
-    const bool hasValidExtension =
-      hasStateVector && elements.size() <= 2 &&
-      (elements.size() == 1 || elements.back().type() == tlv::MappingData);
-    if (!hasStateVector || !hasValidExtension) {
-      NDN_THROW(Error("invalid State Vector Data content"));
+    if (const auto* interest = std::get_if<Interest>(&received.packet)) {
+      auto envelope = SyncProtocolCodec::decode(*interest, m_syncPrefix.getPrefix(-1),
+                                                 SvsProtocolVersion::V2);
+      vvOther = std::make_shared<VersionVector>(std::move(envelope.stateVector));
+      for (const auto& extension : envelope.extensions) {
+        if (extension.type() == tlv::MappingData)
+          extra = extension;
+      }
     }
-    vvOther = std::make_shared<VersionVector>(elements.front());
-    if (elements.size() == 2)
-      extra = elements.back();
+    else {
+      auto content = std::get<Data>(received.packet).getContent();
+      content.parse();
+      const auto& elements = content.elements();
+      const bool hasStateVector = !elements.empty() && elements.front().type() == tlv::StateVector;
+      const bool hasValidExtension =
+        hasStateVector && elements.size() <= 2 &&
+        (elements.size() == 1 || elements.back().type() == tlv::MappingData);
+      if (!hasStateVector || !hasValidExtension) {
+        NDN_THROW(Error("invalid State Vector Data content"));
+      }
+      vvOther = std::make_shared<VersionVector>(elements.front());
+      if (elements.size() == 2)
+        extra = elements.back();
+    }
   }
   catch (const std::exception&) {
     return;
   }
 
-  // Use piggyback mappings only after a configured validator has accepted the Data.
-  if (extra.isValid() && m_recvExtraBlock && m_securityOptions.validator) {
+  const bool hasValidatedExtensions =
+    std::holds_alternative<Data>(received.packet) ||
+    m_securityOptions.interestSigner->signingInfo.getSignerType() !=
+      security::SigningInfo::SIGNER_TYPE_NULL;
+  if (extra.isValid() && m_recvExtraBlock &&
+      (m_v2HmacKeyChain || (hasValidatedExtensions && m_securityOptions.validator))) {
     if (m_receiveExtraOnWorker) {
       try {
         m_recvExtraBlock(extra, *vvOther);
@@ -402,29 +486,29 @@ SVSyncCore::sendSyncInterest()
 void
 SVSyncCore::encodeSyncInterest(VersionVector snapshot, const Block& extra)
 {
-  Data data(m_syncPrefix);
-  Block content(ndn::tlv::Content);
-  content.push_back(snapshot.encode());
+  std::vector<Block> extensions;
   if (extra.isValid()) {
     if (extra.type() != tlv::MappingData)
       NDN_THROW(Error("extra block must be MappingData"));
-    content.push_back(extra);
+    extensions.push_back(extra);
   }
-  Interest interest(m_syncPrefix);
-  interest.setInterestLifetime(1_s);
-  auto encodeParameters = [&] {
-    content.encode();
-    data.setContent(content);
-    m_securityOptions.dataSigner->sign(data);
-    Block params(ndn::tlv::ApplicationParameters);
-    params.push_back(data.wireEncode());
-    params.encode();
-    interest.setApplicationParameters(params);
+  const auto groupPrefix = m_syncPrefix.getPrefix(-1);
+  auto encode = [&] {
+    auto interest = SyncProtocolCodec::encode(groupPrefix, snapshot, extensions, m_protocolOptions,
+      [this] (Data& data) { m_securityOptions.dataSigner->sign(data); });
+    if (m_protocolOptions.version == SvsProtocolVersion::V2) {
+      const auto& signer = m_securityOptions.interestSigner;
+      if (m_v2HmacKeyChain)
+        m_v2HmacKeyChain->sign(interest, signer->signingInfo);
+      else if (signer->signingInfo.getSignerType() != security::SigningInfo::SIGNER_TYPE_NULL)
+        signer->sign(interest);
+    }
+    return interest;
   };
-  encodeParameters();
+  auto interest = encode();
   if (extra.isValid() && interest.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE) {
-    content.erase(content.elements_end() - 1);
-    encodeParameters();
+    extensions.clear();
+    interest = encode();
   }
   if (interest.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
     NDN_THROW(std::length_error("state vector exceeds the packet size limit"));

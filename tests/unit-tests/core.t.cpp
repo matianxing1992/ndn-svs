@@ -215,6 +215,67 @@ BOOST_AUTO_TEST_CASE(RangeContinuationAndShutdown)
   BOOST_CHECK_EQUAL(failures, 0);
 }
 
+BOOST_AUTO_TEST_CASE(ProducerCatchUpUsesObservedSync)
+{
+  for (auto version : {SvsProtocolVersion::V2, SvsProtocolVersion::V3}) {
+    boost::asio::io_context io;
+    DummyClientFace::Options faceOptions;
+    faceOptions.enableRegistrationReply = true;
+    DummyClientFace producer(io, faceOptions), consumer(io, faceOptions);
+    producer.linkTo(consumer);
+    SVSPubSubOptions options;
+    options.syncProtocol.version = version;
+    options.syncProtocol.periodicTimeout = 100_ms;
+    SVSPubSub source("/catch-up", "/writer", producer, [] (const auto&) {}, options);
+    SeqNo observed = 0;
+    SVSPubSub target("/catch-up", "/reader", consumer, [&] (const auto& ranges) {
+      for (const auto& range : ranges) {
+        if (range.nodeId == Name("/writer"))
+          observed = std::max(observed, range.high);
+      }
+    }, options);
+    for (SeqNo seq = 1; seq <= 3; ++seq)
+      BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{1}), seq);
+    runIoUntil(consumer, [&] { return observed == 3; });
+    BOOST_REQUIRE_EQUAL(observed, 3);
+
+    std::vector<SeqNo> recovered;
+    size_t canceledDeliveries = 0;
+    auto canceled = target.subscribeToProducerWithCatchUp(
+      "/writer", [&] (const auto&) { ++canceledDeliveries; }, 3, 2_s);
+    target.unsubscribe(canceled);
+    auto recovering = target.subscribeToProducerWithCatchUp(
+      "/writer", [&] (const auto& item) { recovered.push_back(item.seqNo); }, 2, 2_s);
+    runIoUntil(consumer, [&] { return recovered.size() == 2; });
+    BOOST_REQUIRE_EQUAL(recovered.size(), 2);
+    std::sort(recovered.begin(), recovered.end());
+    BOOST_CHECK_EQUAL(recovered[0], 2);
+    BOOST_CHECK_EQUAL(recovered[1], 3);
+
+    io.restart();
+    io.run_for(20ms);
+    std::vector<SeqNo> fresh;
+    auto agedOut = target.subscribeToProducerWithCatchUp(
+      "/writer", [&] (const auto& item) { fresh.push_back(item.seqNo); }, 3, 1_ms);
+    BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{2}), 4);
+    runIoUntil(consumer, [&] { return recovered.size() >= 3 && !fresh.empty(); });
+    BOOST_REQUIRE_EQUAL(recovered.size(), 3);
+    BOOST_CHECK_EQUAL(recovered.back(), 4);
+    BOOST_REQUIRE_EQUAL(fresh.size(), 1);
+    BOOST_CHECK_EQUAL(fresh.front(), 4);
+    BOOST_CHECK_EQUAL(canceledDeliveries, 0);
+
+    target.unsubscribe(recovering);
+    target.unsubscribe(agedOut);
+    std::vector<SeqNo> topic;
+    target.subscribe("/app", [&] (const auto& item) { topic.push_back(item.seqNo); });
+    BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{3}), 5);
+    runIoUntil(consumer, [&] { return !topic.empty(); });
+    BOOST_REQUIRE_EQUAL(topic.size(), 1);
+    BOOST_CHECK_EQUAL(topic.front(), 5);
+  }
+}
+
 
 BOOST_FIXTURE_TEST_CASE(MergeStateVector, CoreFixture)
 {

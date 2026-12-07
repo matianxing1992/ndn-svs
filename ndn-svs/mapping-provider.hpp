@@ -33,12 +33,12 @@ using MappingEntryPair = std::pair<Name, std::vector<Block>>;
 class MappingList
 {
 public:
-  MappingList();
+  MappingList() = default;
 
-  explicit MappingList(const NodeID& nid);
+  explicit MappingList(const NodeID& nid, SvsProtocolVersion version = SvsProtocolVersion::V3);
 
   /// @brief Decode from Block
-  explicit MappingList(const Block& block);
+  explicit MappingList(const Block& block, SvsProtocolVersion version = SvsProtocolVersion::V3);
 
   /// @brief Encode to Block
   Block encode() const;
@@ -46,6 +46,9 @@ public:
 public:
   NodeID nodeId;
   std::vector<std::pair<SeqNo, MappingEntryPair>> pairs;
+
+private:
+  SvsProtocolVersion m_version = SvsProtocolVersion::V3;
 };
 
 /**
@@ -57,7 +60,8 @@ public:
   MappingProvider(const Name& syncPrefix,
                   const NodeID& id,
                   ndn::Face& face,
-                  const SecurityOptions& securityOptions);
+                  const SecurityOptions& securityOptions,
+                  SvsProtocolVersion version = SvsProtocolVersion::V3);
 
   virtual ~MappingProvider();
 
@@ -125,7 +129,8 @@ private:
 
   MappingProvider(const Name& syncPrefix, const NodeID& id, ndn::Face& face,
                   const SecurityOptions& securityOptions,
-                  const std::shared_ptr<detail::Worker>& worker);
+                  const std::shared_ptr<detail::Worker>& worker,
+                  SvsProtocolVersion version = SvsProtocolVersion::V3);
 
   void addLocalNode(const NodeID& id, const std::shared_ptr<const void>& ticket);
   void replyToMappingQuery(const Interest& interest, const std::shared_ptr<const void>& ticket);
@@ -142,6 +147,7 @@ private:
   const std::shared_ptr<detail::Worker> m_worker;
   const bool m_ownsWorker;
   const Name m_syncPrefix;
+  const SvsProtocolVersion m_version;
   Face& m_face;
   Fetcher m_fetcher;
   const SecurityOptions m_securityOptions;

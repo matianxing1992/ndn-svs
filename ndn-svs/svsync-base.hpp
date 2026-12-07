@@ -192,7 +192,7 @@ private:
   SVSyncBase(const Name& syncPrefix, const Name& dataPrefix, const NodeID& id,
              ndn::Face& face, const UpdateCallback& updateCallback,
              const SecurityOptions& securityOptions, std::shared_ptr<DataStore> dataStore,
-             std::optional<BootstrapTime> bootstrapTime,
+             const SyncProtocolOptions& protocolOptions,
              const std::shared_ptr<detail::Worker>& worker);
 
   void registerDataPrefix(const NodeID& nid, const Name& firstDataName,

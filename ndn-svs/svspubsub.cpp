@@ -150,10 +150,17 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
              *m_onUpdate,
              securityOptions,
              options.dataStore,
-             options.bootstrapTime,
+             [&] {
+               auto protocol = options.syncProtocol;
+               if (!protocol.bootstrapTime)
+                 protocol.bootstrapTime = options.bootstrapTime;
+               return protocol;
+             }(),
              m_worker)
   , m_scheduler(m_face.getIoContext())
-  , m_mappingProvider(syncPrefix, nodePrefix, face, securityOptions, m_worker)
+  , m_mappingProvider(syncPrefix, nodePrefix, face, securityOptions, m_worker,
+                      options.syncProtocol.version)
+  , m_notificationMappingList(EMPTY_NAME, options.syncProtocol.version)
 {
   auto& core = m_svsync.getCore();
   core.m_admitUpdate = [this] { return m_updates.size() < Fetcher::WINDOW_SIZE; };
@@ -423,6 +430,54 @@ SVSPubSub::subscribeToProducer(const Name& nodePrefix,
   });
 }
 
+uint32_t
+SVSPubSub::subscribeToProducerWithCatchUp(const Name& nodePrefix,
+                                          const SubscriptionCallback& callback,
+                                          size_t maxKnownPublications,
+                                          time::milliseconds catchUpAge,
+                                          bool prefetch, bool packets)
+{
+  if (maxKnownPublications == 0 || catchUpAge <= 0_ms)
+    return subscribeToProducer(nodePrefix, callback, prefetch, packets);
+
+  return m_worker->call([&] {
+    const auto limit = std::min(maxKnownPublications, MAX_RECENT_PRODUCER_UPDATES);
+    const auto now = time::steady_clock::now();
+    std::set<PublicationKey> selected;
+    std::vector<PendingRange> ranges;
+    for (auto it = m_recentProducerUpdates.rbegin(); it != m_recentProducerUpdates.rend(); ++it) {
+      if (now - it->observedAt > catchUpAge || ranges.size() == limit)
+        break;
+      const auto& info = it->range;
+      if (!nodePrefix.isPrefixOf(info.nodeId))
+        continue;
+      for (auto seq = info.high;; --seq) {
+        if (selected.emplace(info.nodeId, info.bootstrapTime, seq).second)
+          ranges.emplace_back(MissingDataInfo{info.nodeId, seq, seq, info.incomingFace,
+                                               info.bootstrapTime});
+        if (seq == info.low || ranges.size() == limit)
+          break;
+      }
+    }
+    Ticket ticket;
+    if (!ranges.empty()) {
+      if (m_updates.size() >= Fetcher::WINDOW_SIZE)
+        NDN_THROW(std::runtime_error("SVS producer catch-up queue is full"));
+      ticket = m_worker->require();
+    }
+    const auto handle = ++m_subscriptionCount;
+    Subscription sub{handle, nodePrefix, callback, packets, prefetch, nullptr};
+    sub.catchUp = true;
+    m_producerSubscriptions.push_back(std::move(sub));
+    if (ticket) {
+      const auto count = ranges.size();
+      m_updates.push_back({std::move(ticket), std::move(ranges), count, 0, handle});
+      scheduleUpdates();
+    }
+    return handle;
+  });
+}
+
 void
 SVSPubSub::unsubscribe(uint32_t handle)
 {
@@ -439,6 +494,9 @@ SVSPubSub::unsubscribe(uint32_t handle)
     };
     remove(m_producerSubscriptions);
     remove(m_prefixSubscriptions);
+    m_updates.erase(std::remove_if(m_updates.begin(), m_updates.end(), [handle] (const auto& update) {
+      return update.catchUpSubscriber != 0 && update.catchUpSubscriber == handle;
+    }), m_updates.end());
     if (hadSubscriptions && m_producerSubscriptions.empty() && m_prefixSubscriptions.empty()) {
       m_mappingProvider.m_fetcher.cancel(m_subscriptionScope);
       m_svsync.m_fetcher.cancel(m_subscriptionScope);
@@ -456,8 +514,14 @@ SVSPubSub::unsubscribe(uint32_t handle)
 void
 SVSPubSub::updateCallbackInternal(std::vector<MissingDataInfo> info, Ticket ticket)
 {
+  const auto now = time::steady_clock::now();
+  for (const auto& range : info) {
+    m_recentProducerUpdates.push_back({range, now});
+    if (m_recentProducerUpdates.size() > MAX_RECENT_PRODUCER_UPDATES)
+      m_recentProducerUpdates.pop_front();
+  }
   if (!m_producerSubscriptions.empty() || !m_prefixSubscriptions.empty()) {
-    PendingUpdate update{ticket, {}, info.size()};
+    PendingUpdate update{ticket, {}, info.size(), m_subscriptionCount};
     update.ranges.reserve(info.size());
     for (const auto& range : info)
       update.ranges.emplace_back(range);
@@ -509,11 +573,17 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
 {
   auto& pending = update.ranges[index];
   const auto& range = pending.info;
+  const bool isCatchUp = update.catchUpSubscriber != 0;
+  auto matchesProducer = [&] (const auto& sub) {
+    return sub.prefix.isPrefixOf(range.nodeId) &&
+      (isCatchUp ? sub.id == update.catchUpSubscriber :
+                   (!sub.catchUp || sub.id <= update.lastLiveSubscriber));
+  };
   if (pending.next == 0) {
     pending.next = range.low;
     const bool prefetch = std::any_of(m_producerSubscriptions.begin(), m_producerSubscriptions.end(),
                                      [&] (const auto& sub) {
-      return sub.prefetch && sub.prefix.isPrefixOf(range.nodeId);
+      return !isCatchUp && sub.prefetch && matchesProducer(sub);
     });
     if (prefetch && range.high != std::numeric_limits<SeqNo>::max()) {
       if (auto ticket = m_worker->reserve()) {
@@ -527,11 +597,11 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
   const PublicationKey publication(range.nodeId, range.bootstrapTime, pending.next);
   std::vector<Subscription> subscriptions;
   for (const auto& sub : m_producerSubscriptions) {
-    if (sub.prefix.isPrefixOf(range.nodeId))
+    if (matchesProducer(sub))
       subscriptions.push_back(sub);
   }
 
-  if (!m_prefixSubscriptions.empty() &&
+  if (!isCatchUp && !m_prefixSubscriptions.empty() &&
       (subscriptions.empty() || m_opts.mappingFilter || m_opts.maxPubAge > 0_ms) &&
       pending.missingMappings.count(pending.next) == 0) {
     std::optional<MappingEntryPair> mapping;
@@ -571,9 +641,27 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
     }
   }
 
-  if (!subscriptions.empty() && !m_fetches.count(publication)) {
-    m_fetches.emplace(publication, Fetch{std::move(subscriptions), update.ticket, 0, {}});
-    fetchPublication(publication, m_opts.dataRetries, m_securityOptions.nRetriesOnValidationFail);
+  if (!subscriptions.empty()) {
+    auto existing = m_fetches.find(publication);
+    if (existing == m_fetches.end()) {
+      auto& fetch = m_fetches.emplace(
+        publication, Fetch{std::move(subscriptions), update.ticket, 0, {}}).first->second;
+      fetch.catchUpOnly = isCatchUp;
+      fetchPublication(publication, m_opts.dataRetries, m_securityOptions.nRetriesOnValidationFail);
+    }
+    else if (isCatchUp || existing->second.catchUpOnly) {
+      auto& fetch = existing->second;
+      if (fetch.hasFaceWork && std::any_of(subscriptions.begin(), subscriptions.end(),
+                                          [] (const auto& sub) { return sub.isPacketSubscription; })) {
+        return false;
+      }
+      for (auto& sub : subscriptions) {
+        if (std::none_of(fetch.subscriptions.begin(), fetch.subscriptions.end(),
+                         [&] (const auto& other) { return other.id == sub.id; }))
+          fetch.subscriptions.push_back(std::move(sub));
+      }
+      fetch.catchUpOnly = fetch.catchUpOnly && isCatchUp;
+    }
   }
 
   pending.filterResult.reset();
@@ -685,7 +773,7 @@ SVSPubSub::getSubscriptions(const PublicationKey& publication, const Name& name)
   }
   // Producer fetches reveal the application name; topic delivery still needs mappings
   // when a mapping filter or publication-age limit is configured.
-  if (!m_opts.mappingFilter && m_opts.maxPubAge == 0_ms) {
+  if (!m_fetches.at(publication).catchUpOnly && !m_opts.mappingFilter && m_opts.maxPubAge == 0_ms) {
     for (const auto& sub : m_prefixSubscriptions) {
       if (sub.matches(name) &&
           std::none_of(subscriptions.begin(), subscriptions.end(), [&] (const auto& queued) {
@@ -1025,8 +1113,7 @@ SVSPubSub::onGetExtraData(const VersionVector& vv)
   const auto epoch = node->second.find(m_svsync.getCore().getBootstrapTime());
   if (epoch == node->second.end())
     return {};
-  MappingList copy;
-  copy.nodeId = m_notificationMappingList.nodeId;
+  MappingList copy(m_notificationMappingList.nodeId, m_opts.syncProtocol.version);
   auto& pending = m_notificationMappingList.pairs;
   for (auto it = pending.begin(); it != pending.end();) {
     if (it->first <= epoch->second) {
@@ -1040,7 +1127,7 @@ SVSPubSub::onGetExtraData(const VersionVector& vv)
   if (copy.pairs.empty())
     return {};
   if (pending.empty())
-    m_notificationMappingList = MappingList();
+    m_notificationMappingList.nodeId = EMPTY_NAME;
   return copy.encode();
 }
 
@@ -1048,7 +1135,7 @@ void
 SVSPubSub::onRecvExtraData(const Block& block, const VersionVector& vv)
 {
   try {
-    MappingList list(block);
+    MappingList list(block, m_opts.syncProtocol.version);
     const auto node = std::find_if(
       vv.begin(), vv.end(), [&] (const auto& entry) { return entry.first == list.nodeId; });
     // MappingData does not include bootstrap time.

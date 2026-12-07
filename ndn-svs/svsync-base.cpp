@@ -37,14 +37,15 @@ SVSyncBase::SVSyncBase(const Name& syncPrefix,
                        std::shared_ptr<DataStore> dataStore,
                        std::optional<BootstrapTime> bootstrapTime)
   : SVSyncBase(syncPrefix, dataPrefix, id, face, updateCallback, securityOptions,
-               std::move(dataStore), bootstrapTime, nullptr)
+               std::move(dataStore),
+               SyncProtocolOptions{SvsProtocolVersion::V3, bootstrapTime, {}, {}, {}}, nullptr)
 {
 }
 
 SVSyncBase::SVSyncBase(const Name& syncPrefix, const Name& dataPrefix, const NodeID& id,
                        ndn::Face& face, const UpdateCallback& updateCallback,
                        const SecurityOptions& securityOptions, std::shared_ptr<DataStore> dataStore,
-                       std::optional<BootstrapTime> bootstrapTime,
+                       const SyncProtocolOptions& protocolOptions,
                        const std::shared_ptr<detail::Worker>& worker)
   : m_syncPrefix(syncPrefix)
   , m_dataPrefix(dataPrefix)
@@ -56,7 +57,7 @@ SVSyncBase::SVSyncBase(const Name& syncPrefix, const Name& dataPrefix, const Nod
   , m_fetcher(face, securityOptions, m_worker)
   , m_onUpdate(updateCallback)
   , m_dataStore(std::move(dataStore))
-  , m_core(m_face, m_syncPrefix, m_onUpdate, securityOptions, m_id, bootstrapTime, m_worker)
+  , m_core(m_face, m_syncPrefix, m_onUpdate, securityOptions, m_id, protocolOptions, m_worker)
 {
   // Register new data store
   if (m_dataStore == DEFAULT_DATASTORE)
@@ -180,7 +181,8 @@ void
 SVSyncBase::registerDataPrefix(const NodeID& nid, const Name& firstDataName,
                                const std::shared_ptr<const void>& ticket)
 {
-  const auto prefix = firstDataName.getPrefix(-2);
+  const auto isV2 = m_core.getProtocolOptions().version == SvsProtocolVersion::V2;
+  const auto prefix = firstDataName.getPrefix(isV2 ? -1 : -2);
   if (m_dataPrefix.isPrefixOf(prefix) || !m_localAliases.insert(nid).second)
     return;
 

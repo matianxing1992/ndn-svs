@@ -19,7 +19,7 @@
 
 #include "common.hpp"
 #include "security-options.hpp"
-#include "version-vector.hpp"
+#include "sync-protocol.hpp"
 
 #include <ndn-cxx/util/random.hpp>
 #include <ndn-cxx/util/scheduler.hpp>
@@ -28,6 +28,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <variant>
 
 namespace ndn::svs {
 
@@ -127,6 +128,15 @@ public:
   {
     return m_bootstrapTime;
   }
+
+  const ResolvedSyncProtocolOptions&
+  getProtocolOptions() const
+  {
+    return m_protocolOptions;
+  }
+
+  /** @brief Override the delay of subsequent periodic Sync retransmissions. */
+  void setPeriodicSyncTime(time::milliseconds interval, double jitter = 0.1);
 
   /**
    * @brief Update the seqNo of the local session
@@ -259,16 +269,22 @@ private:
              std::optional<BootstrapTime> bootstrapTime,
              const std::shared_ptr<detail::Worker>& worker);
 
+  SVSyncCore(ndn::Face& face, const Name& syncPrefix, const UpdateCallback& onUpdate,
+             const SecurityOptions& securityOptions, const NodeID& nid,
+             const SyncProtocolOptions& protocolOptions,
+             const std::shared_ptr<detail::Worker>& worker);
+
   using Ticket = std::shared_ptr<const void>;
 
   struct ReceivedSync
   {
-    Data data;
+    std::variant<Data, Interest> packet;
     uint64_t incomingFace;
     Ticket ticket;
   };
 
   void decodeSyncInterest(const Interest& interest, Ticket ticket);
+  void validateV2SyncInterest(const Interest& interest, uint64_t incomingFace, Ticket ticket);
   void onSyncInterestValidated(ReceivedSync received);
   void applySync(const VersionVector& vv, uint64_t incomingFace, Ticket ticket);
   void encodeSyncInterest(VersionVector snapshot, const Block& extra);
@@ -280,10 +296,12 @@ private:
   const Ticket m_timerTicket;
   // Communication
   ndn::Face& m_face;
+  const ResolvedSyncProtocolOptions m_protocolOptions;
   const Name m_syncPrefix;
   const SecurityOptions m_securityOptions;
   const NodeID m_id;
   const BootstrapTime m_bootstrapTime;
+  std::optional<KeyChain> m_v2HmacKeyChain;
   ndn::ScopedRegisteredPrefixHandle m_syncRegisteredPrefix;
 
   const UpdateCallback m_onUpdate;

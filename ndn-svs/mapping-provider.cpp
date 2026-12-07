@@ -34,14 +34,14 @@ makeMappingKey(const NodeID& nodeId, BootstrapTime bootstrapTime, SeqNo seqNo)
     .appendSequenceNumber(seqNo);
 }
 
-MappingList::MappingList() = default;
-
-MappingList::MappingList(const NodeID& nid)
+MappingList::MappingList(const NodeID& nid, SvsProtocolVersion version)
   : nodeId(nid)
+  , m_version(version)
 {
 }
 
-MappingList::MappingList(const Block& block)
+MappingList::MappingList(const Block& block, SvsProtocolVersion version)
+  : m_version(version)
 {
   if (block.type() != tlv::MappingData)
     NDN_THROW(ndn::tlv::Error("expected MappingData"));
@@ -57,8 +57,9 @@ MappingList::MappingList(const Block& block)
       it->parse();
 
       const auto& elements = it->elements();
+      const auto seqType = m_version == SvsProtocolVersion::V2 ? tlv::SeqNo : tlv::MappingSeqNo;
       const bool hasValidEntry = elements.size() >= 2 &&
-                                 elements.at(0).type() == tlv::MappingSeqNo &&
+                                 elements.at(0).type() == seqType &&
                                  elements.at(1).type() == ndn::tlv::Name;
       if (!hasValidEntry) {
         NDN_THROW(ndn::tlv::Error("MappingEntry must begin with SeqNo and Name"));
@@ -97,7 +98,8 @@ MappingList::encode() const
     entryLength += ndn::encoding::prependBlock(enc, mapping.first.wireEncode());
 
     // SeqNo
-    entryLength += ndn::encoding::prependNonNegativeIntegerBlock(enc, tlv::MappingSeqNo, seq);
+    const auto seqType = m_version == SvsProtocolVersion::V2 ? tlv::SeqNo : tlv::MappingSeqNo;
+    entryLength += ndn::encoding::prependNonNegativeIntegerBlock(enc, seqType, seq);
 
     totalLength += enc.prependVarNumber(entryLength);
     totalLength += enc.prependVarNumber(tlv::MappingEntry);
@@ -114,17 +116,20 @@ MappingList::encode() const
 MappingProvider::MappingProvider(const Name& syncPrefix,
                                  const NodeID& id,
                                  ndn::Face& face,
-                                 const SecurityOptions& securityOptions)
-  : MappingProvider(syncPrefix, id, face, securityOptions, nullptr)
+                                 const SecurityOptions& securityOptions,
+                                 SvsProtocolVersion version)
+  : MappingProvider(syncPrefix, id, face, securityOptions, nullptr, version)
 {
 }
 
 MappingProvider::MappingProvider(const Name& syncPrefix, const NodeID& id, ndn::Face& face,
                                  const SecurityOptions& securityOptions,
-                                 const std::shared_ptr<detail::Worker>& worker)
+                                 const std::shared_ptr<detail::Worker>& worker,
+                                 SvsProtocolVersion version)
   : m_worker(worker ? worker : std::make_shared<detail::Worker>(face.getIoContext()))
   , m_ownsWorker(!worker)
   , m_syncPrefix(syncPrefix)
+  , m_version(version)
   , m_face(face)
   , m_fetcher(face,
               [&] {
@@ -188,7 +193,8 @@ MappingProvider::insertMapping(const NodeID& nodeId,
   const auto key = makeMappingKey(nodeId, bootstrapTime, seqNo);
   auto packet = m_localMappingPackets.find(key);
   if (packet != m_localMappingPackets.end() &&
-      MappingList(packet->second->getContent().blockFromValue()).pairs.front().second != entry) {
+      MappingList(packet->second->getContent().blockFromValue(), m_version).pairs.front().second !=
+        entry) {
     m_localMappingPackets.erase(packet);
     packet = m_localMappingPackets.end();
   }
@@ -211,7 +217,7 @@ MappingProvider::validateMappingSize(const NodeID& id,
 {
   if (seq == 0)
     NDN_THROW(std::invalid_argument("mapping sequence number must be positive"));
-  MappingList list(id);
+  MappingList list(id, m_version);
   list.pairs.emplace_back(seq, entry);
   Data data(getMappingQueryDataName({id, seq, seq, 0, bootstrapTime}));
   data.setContent(list.encode());
@@ -249,7 +255,7 @@ MappingProvider::replyToMappingQuery(const Interest& interest,
   if (m_localNodes.count(query.nodeId) == 0)
     return;
 
-  MappingList queryResponse(query.nodeId);
+  MappingList queryResponse(query.nodeId, m_version);
 
   for (SeqNo i = query.low;; ++i) {
     try {
@@ -354,7 +360,7 @@ MappingProvider::fetchMappings(const MissingDataInfo& info, const MappingListCal
       if (data.getName() != interest.getName())
         NDN_THROW(ndn::tlv::Error("MappingData does not match the requested name"));
       Block block = data.getContent().blockFromValue();
-      list = MappingList(block);
+      list = MappingList(block, m_version);
       std::set<SeqNo> sequences;
       if (list.nodeId != info.nodeId)
         NDN_THROW(ndn::tlv::Error("MappingData does not match the requested node and range"));
@@ -398,6 +404,8 @@ Name
 MappingProvider::getMappingQueryDataName(const MissingDataInfo& info)
 {
   Name name = Name(info.nodeId).append(m_syncPrefix);
+  if (m_version == SvsProtocolVersion::V2)
+    return name.append("MAPPING").appendNumber(info.low).appendNumber(info.high);
   return name
     .append(ndn::name::Component::fromNumber(info.bootstrapTime, ndn::tlv::TimestampNameComponent))
     .append("MAPPING")
@@ -409,20 +417,25 @@ MissingDataInfo
 MappingProvider::parseMappingQueryDataName(const Name& name)
 {
   MissingDataInfo info;
-  if (name.size() < m_syncPrefix.size() + 4)
+  const bool isV2 = m_version == SvsProtocolVersion::V2;
+  const size_t suffixLength = isV2 ? 3 : 4;
+  if (name.size() < m_syncPrefix.size() + suffixLength)
     NDN_THROW(std::invalid_argument("invalid SVS-PS Mapping query name"));
-  const NodeID node = name.getPrefix(-4 - m_syncPrefix.size());
+  const NodeID node = name.getPrefix(-static_cast<ssize_t>(suffixLength + m_syncPrefix.size()));
   const Name expectedPrefix = Name(node).append(m_syncPrefix);
   const bool hasValidPrefix = name.getPrefix(expectedPrefix.size()) == expectedPrefix;
-  const bool hasValidSuffix = name.get(-3) == Name::Component("MAPPING") &&
-                              name.get(-4).isTimestamp() && name.get(-2).isSequenceNumber() &&
-                              name.get(-1).isSequenceNumber();
+  const bool hasValidNumbers = isV2 ?
+    name.get(-2).type() == ndn::tlv::GenericNameComponent && name.get(-2).isNumber() &&
+      name.get(-1).type() == ndn::tlv::GenericNameComponent && name.get(-1).isNumber() :
+    name.get(-4).isTimestamp() && name.get(-2).isSequenceNumber() &&
+      name.get(-1).isSequenceNumber();
+  const bool hasValidSuffix = name.get(-3) == Name::Component("MAPPING") && hasValidNumbers;
   if (!hasValidPrefix || !hasValidSuffix) {
     NDN_THROW(std::invalid_argument("invalid SVS-PS Mapping query name"));
   }
-  info.bootstrapTime = name.get(-4).toNumber();
-  info.low = name.get(-2).toSequenceNumber();
-  info.high = name.get(-1).toSequenceNumber();
+  info.bootstrapTime = isV2 ? 0 : name.get(-4).toNumber();
+  info.low = name.get(-2).toNumber();
+  info.high = name.get(-1).toNumber();
   if (info.low == 0 || info.high < info.low)
     NDN_THROW(std::invalid_argument("invalid SVS-PS Mapping query range"));
   info.nodeId = node;
