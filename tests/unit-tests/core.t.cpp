@@ -499,6 +499,76 @@ BOOST_AUTO_TEST_CASE(AsyncPublicationBacklogLeavesReceiveCapacity)
                                            {std::move(metadata)}), std::runtime_error);
 }
 
+BOOST_AUTO_TEST_CASE(ReservedPublicationSequenceSurvivesMixedCallers)
+{
+  DummyClientFace face;
+  auto security = SecurityOptions::DEFAULT;
+  std::promise<void> releaseFirst;
+  std::promise<void> releaseFailure;
+  const auto firstGate = releaseFirst.get_future().share();
+  const auto failureGate = releaseFailure.get_future().share();
+  security.pubSigner = std::make_shared<ObservedSigner>(security.pubSigner,
+    [&] (const Data& data) {
+      if (data.getName() == Name("/held"))
+        firstGate.wait_for(2s);
+      else if (data.getName() == Name("/fail")) {
+        failureGate.wait_for(2s);
+        throw std::runtime_error("reservation signing failed");
+      }
+    });
+  SVSPubSub source("/reservations", "/a", face, [] (const auto&) {}, {}, security);
+  const Buffer bytes{1};
+  auto first = std::async(std::launch::async, [&] { return source.publishAsync("/held", bytes); });
+  const auto firstReady = first.wait_for(500ms);
+  if (firstReady != std::future_status::ready)
+    releaseFirst.set_value();
+  BOOST_REQUIRE(firstReady == std::future_status::ready);
+  BOOST_CHECK_EQUAL(first.get(), 1);
+  BOOST_CHECK_EQUAL(source.getSVSync().getCore().getSeqNo(), 0);
+
+  SeqNo completed = 0;
+  source.publishAsync("/callback", Buffer{2}, [&] (SeqNo seq, auto error) {
+    BOOST_CHECK(!error);
+    completed = seq;
+  });
+  BOOST_CHECK_EQUAL(source.publishAsync("/next", bytes), 3);
+  auto sync = std::async(std::launch::async, [&] { return source.publish("/sync", bytes); });
+  releaseFirst.set_value();
+  BOOST_CHECK_EQUAL(sync.get(), 4);
+  runIoUntil(face, [&] { return completed != 0; });
+  BOOST_CHECK_EQUAL(completed, 2);
+  BOOST_REQUIRE_EQUAL(source.getSVSync().getCore().getSeqNo(), 4);
+
+  BOOST_CHECK_EQUAL(source.publishAsync("/fail", bytes), 5);
+  bool canceled = false;
+  source.publishAsync("/queued", Buffer{3}, [&] (SeqNo seq, auto error) {
+    BOOST_CHECK_EQUAL(seq, 0);
+    canceled = error != nullptr;
+  });
+  releaseFailure.set_value();
+  runIoUntil(face, [&] { return canceled; });
+  BOOST_REQUIRE(canceled);
+  BOOST_CHECK_EQUAL(source.getSVSync().getCore().getSeqNo(), 4);
+  BOOST_CHECK_THROW(source.publishAsync("/cannot-reuse", bytes), std::runtime_error);
+  BOOST_CHECK_THROW(source.publish("/also-stopped", bytes), std::runtime_error);
+  BOOST_CHECK_EQUAL(source.publish("/other", bytes, "/alias"), 1);
+  const auto stats = source.getPublicationPreparationStats();
+  BOOST_CHECK_EQUAL(stats.failed, 1);
+  BOOST_CHECK_EQUAL(stats.cancelled, 1);
+  BOOST_CHECK_EQUAL(stats.outstanding, 0);
+
+  bool completedAfterClose = false;
+  {
+    SVSPubSub closing("/closing", "/b", face, [] (const auto&) {});
+    BOOST_CHECK_EQUAL(closing.publishAsync("/reserved", bytes), 1);
+    closing.publishAsync("/callback", Buffer{2},
+      [&] (SeqNo, auto) { completedAfterClose = true; });
+  }
+  face.getIoContext().restart();
+  face.getIoContext().run_for(20ms);
+  BOOST_CHECK(!completedAfterClose);
+}
+
 BOOST_AUTO_TEST_CASE(PublicationNameIncludesSessionAndTypedSequence)
 {
   DummyClientFace face;

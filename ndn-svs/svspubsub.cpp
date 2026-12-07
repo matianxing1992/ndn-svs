@@ -199,11 +199,28 @@ SVSPubSub::publish(const Name& name,
                    time::milliseconds freshnessPeriod,
                    std::vector<Block> mappingBlocks)
 {
-  const auto ticket = m_worker->require();
-  return m_worker->call([&] {
-    return prepareAndPublish(name, value, nodePrefix, freshnessPeriod,
+  const auto& nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
+  return publishAndWait(nid, [&] (const Ticket& ticket) {
+    return prepareAndPublish(name, value, nid, freshnessPeriod,
                              std::move(mappingBlocks), ticket);
   });
+}
+
+SeqNo
+SVSPubSub::publishAndWait(const NodeID& node, PreparePublication prepare)
+{
+  if (m_worker->isCurrent())
+    NDN_THROW(std::logic_error("synchronous publication cannot wait on its own worker"));
+  auto completion = std::make_shared<std::promise<SeqNo>>();
+  auto result = completion->get_future();
+  submitPublication(node, std::move(prepare),
+    [completion = std::move(completion)] (SeqNo seq, std::exception_ptr error) {
+      if (error)
+        completion->set_exception(error);
+      else
+        completion->set_value(seq);
+    }, m_worker->require(), PublicationMode::SYNCHRONOUS);
+  return result.get();
 }
 
 void
@@ -213,6 +230,25 @@ SVSPubSub::publishAsync(const Name& name, Buffer value, PublishCallback complete
 {
   if (!complete)
     NDN_THROW(std::invalid_argument("publishAsync requires a completion callback"));
+  submitOwnedPublication(name, std::move(value), std::move(complete), nodePrefix, freshnessPeriod,
+                         std::move(mappingBlocks), PublicationMode::ASYNC_CALLBACK);
+}
+
+SeqNo
+SVSPubSub::publishAsync(const Name& name, span<const uint8_t> value,
+                        const Name& nodePrefix, time::milliseconds freshnessPeriod,
+                        std::vector<Block> mappingBlocks)
+{
+  return submitOwnedPublication(name, Buffer(value.begin(), value.end()), {},
+                                 nodePrefix, freshnessPeriod, std::move(mappingBlocks),
+                                 PublicationMode::ASYNC_RESERVED);
+}
+
+SeqNo
+SVSPubSub::submitOwnedPublication(const Name& name, Buffer value, PublishCallback complete,
+                                  const Name& nodePrefix, time::milliseconds freshnessPeriod,
+                                  std::vector<Block> mappingBlocks, PublicationMode mode)
+{
   size_t bytes = value.capacity();
   auto countBytes = [&] (size_t size) {
     if (size > std::numeric_limits<size_t>::max() - bytes)
@@ -237,32 +273,103 @@ SVSPubSub::publishAsync(const Name& name, Buffer value, PublishCallback complete
   const auto ticket = m_worker->reservePublication(bytes);
   if (!ticket)
     NDN_THROW(std::runtime_error("SVS worker is closed or its publication limit was reached"));
-  auto publish = [this, name, value = std::move(value), complete = std::move(complete),
-                  nodePrefix, freshnessPeriod, mappingBlocks = std::move(mappingBlocks),
-                  ticket]() mutable {
+  const auto& nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
+  return submitPublication(nid,
+    [this, name, value = std::move(value), nid, freshnessPeriod,
+     mappingBlocks = std::move(mappingBlocks)] (const Ticket& work) mutable {
+      return prepareAndPublish(name, make_span(value.data(), value.size()), nid,
+                               freshnessPeriod, std::move(mappingBlocks), work);
+    }, std::move(complete), ticket, mode);
+}
+
+SeqNo
+SVSPubSub::submitPublication(const NodeID& node, PreparePublication prepare,
+                             PublishCallback complete, Ticket ticket, PublicationMode mode)
+{
+  const bool async = mode != PublicationMode::SYNCHRONOUS;
+  auto publish = [this, node, prepare = std::move(prepare), complete = std::move(complete),
+                  ticket, async, mode]() mutable {
+    SeqNo previous;
+    bool stopped;
+    {
+      std::lock_guard lock(m_publicationMutex);
+      const auto& sequence = m_publicationSequences.at(node);
+      previous = sequence.committed;
+      stopped = sequence.stopped;
+    }
     SeqNo seqNo = 0;
     std::exception_ptr error;
     try {
-      seqNo = prepareAndPublish(name, make_span(value.data(), value.size()), nodePrefix,
-                                freshnessPeriod, std::move(mappingBlocks), ticket);
+      if (stopped)
+        NDN_THROW(std::runtime_error("SVS producer stopped after a reserved publication failed"));
+      if (m_svsync.getCore().getSeqNo(node) != previous)
+        NDN_THROW(std::runtime_error("SVS publication sequence changed outside the publication queue"));
+      seqNo = prepare(ticket);
     }
     catch (...) {
       error = std::current_exception();
-      ++m_publicationsFailed;
     }
-    --m_publicationsOutstanding;
-    m_worker->onFace([complete = std::move(complete), seqNo, error] { complete(seqNo, error); },
-                     ticket);
+    {
+      std::lock_guard lock(m_publicationMutex);
+      auto it = m_publicationSequences.find(node);
+      auto& sequence = it->second;
+      if (!error)
+        sequence.committed = seqNo;
+      // Renumbering this gap would change a sequence already returned to a caller.
+      else if (sequence.lastExposed > sequence.committed)
+        sequence.stopped = true;
+      if (--sequence.outstanding == 0 && !sequence.stopped)
+        m_publicationSequences.erase(it);
+    }
+    if (async) {
+      if (stopped)
+        ++m_publicationsCancelled;
+      else if (error)
+        ++m_publicationsFailed;
+      --m_publicationsOutstanding;
+    }
+    if (mode == PublicationMode::ASYNC_CALLBACK) {
+      m_worker->onFace([complete = std::move(complete), seqNo, error] { complete(seqNo, error); },
+                       ticket);
+    }
+    else if (mode == PublicationMode::SYNCHRONOUS) {
+      complete(seqNo, error);
+    }
   };
-  ++m_publicationsOutstanding;
+
+  // Assign sequence positions in the same order as Worker admission.
+  std::lock_guard lock(m_publicationMutex);
+  auto it = m_publicationSequences.find(node);
+  if (it == m_publicationSequences.end()) {
+    it = m_publicationSequences.emplace(node,
+      PublicationSequence{m_svsync.getCore().getSeqNo(node)}).first;
+  }
+  auto& sequence = it->second;
+  if (sequence.stopped)
+    NDN_THROW(std::runtime_error("SVS producer stopped after a reserved publication failed"));
+  if (sequence.outstanding >= std::numeric_limits<SeqNo>::max() - sequence.committed) {
+    if (sequence.outstanding == 0)
+      m_publicationSequences.erase(it);
+    NDN_THROW(std::overflow_error("publication sequence number is exhausted"));
+  }
+  const auto reservation = sequence.committed + sequence.outstanding + 1;
+  if (async)
+    ++m_publicationsOutstanding;
   try {
     if (!m_worker->post(std::move(publish), ticket))
       NDN_THROW(std::runtime_error("SVS worker closed before admitting publication"));
   }
   catch (...) {
-    --m_publicationsOutstanding;
+    if (async)
+      --m_publicationsOutstanding;
+    if (sequence.outstanding == 0)
+      m_publicationSequences.erase(it);
     throw;
   }
+  ++sequence.outstanding;
+  if (mode == PublicationMode::ASYNC_RESERVED)
+    sequence.lastExposed = reservation;
+  return reservation;
 }
 
 SeqNo
@@ -339,12 +446,11 @@ SVSPubSub::prepareAndPublish(const Name& name, span<const uint8_t> value, const 
 SeqNo
 SVSPubSub::publishPacket(const Data& data, const Name& nodePrefix, std::vector<Block> mappingBlocks)
 {
-  const auto ticket = m_worker->require();
-  return m_worker->call([&] {
+  const auto& nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
+  return publishAndWait(nid, [&] (const Ticket& ticket) {
     if (data.getFinalBlock())
       NDN_THROW(std::invalid_argument(
         "publishPacket requires unsegmented Data; use publish for segmented blobs"));
-    const NodeID nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
     const SeqNo previous = m_svsync.getCore().getSeqNo(nid);
     if (previous == std::numeric_limits<SeqNo>::max())
       NDN_THROW(std::overflow_error("publication sequence number is exhausted"));

@@ -31,6 +31,8 @@
 #include <atomic>
 #include <deque>
 #include <exception>
+#include <map>
+#include <mutex>
 #include <set>
 #include <tuple>
 
@@ -185,6 +187,15 @@ public:
                     time::milliseconds freshnessPeriod = FRESH_FOREVER,
                     std::vector<Block> mappingBlocks = {});
 
+  /** Queue a publication and return its reserved sequence before signing and commitment.
+   *  If an earlier publication fails after a sequence was exposed, this producer stops
+   *  publishing for the remainder of the session.
+   */
+  SeqNo publishAsync(const Name& name, span<const uint8_t> value,
+                      const Name& nodePrefix = EMPTY_NAME,
+                      time::milliseconds freshnessPeriod = FRESH_FOREVER,
+                      std::vector<Block> mappingBlocks = {});
+
   /**
    * @brief Subscribe to a application name prefix.
    *
@@ -294,6 +305,22 @@ private:
 
   using PublicationKey = std::tuple<Name, BootstrapTime, SeqNo>;
   using Ticket = std::shared_ptr<const void>;
+  using PreparePublication = std::function<SeqNo(const Ticket&)>;
+
+  enum class PublicationMode
+  {
+    SYNCHRONOUS,
+    ASYNC_CALLBACK,
+    ASYNC_RESERVED,
+  };
+
+  struct PublicationSequence
+  {
+    SeqNo committed;
+    SeqNo lastExposed = 0;
+    size_t outstanding = 0;
+    bool stopped = false;
+  };
 
   struct PendingRange
   {
@@ -362,6 +389,13 @@ private:
                           time::milliseconds freshnessPeriod, std::vector<Block> mappingBlocks,
                           const std::shared_ptr<const void>& ticket);
 
+  SeqNo submitOwnedPublication(const Name& name, Buffer value, PublishCallback complete,
+                               const Name& nodePrefix, time::milliseconds freshnessPeriod,
+                               std::vector<Block> mappingBlocks, PublicationMode mode);
+  SeqNo submitPublication(const NodeID& node, PreparePublication prepare, PublishCallback complete,
+                          Ticket ticket, PublicationMode mode);
+  SeqNo publishAndWait(const NodeID& node, PreparePublication prepare);
+
   void commitPublication(const NodeID& nid, SeqNo seqNo, const Name& name,
                          std::vector<Block> mappingBlocks,
                          span<const std::shared_ptr<const Data>> packets,
@@ -402,6 +436,8 @@ private:
   const SVSPubSubOptions m_opts;
   const SecurityOptions m_securityOptions;
   const std::shared_ptr<detail::Worker> m_worker;
+  std::mutex m_publicationMutex;
+  std::map<NodeID, PublicationSequence> m_publicationSequences;
   std::atomic_uint64_t m_publicationsFailed{0};
   std::atomic_uint64_t m_publicationsCancelled{0};
   std::atomic_uint64_t m_publicationsOutstanding{0};
