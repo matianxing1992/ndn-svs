@@ -179,9 +179,17 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
 SVSPubSub::~SVSPubSub()
 {
   m_worker->close();
+  m_publicationsCancelled += m_publicationsOutstanding.exchange(0);
   m_lifetime.reset();
   for (const auto& entry : m_segmentFetchers)
     entry.second->stop();
+}
+
+SVSPubSub::PublicationPreparationStats
+SVSPubSub::getPublicationPreparationStats() const noexcept
+{
+  const auto outstanding = m_publicationsOutstanding.load();
+  return {m_publicationsFailed.load(), m_publicationsCancelled.load(), outstanding};
 }
 
 SeqNo
@@ -229,10 +237,9 @@ SVSPubSub::publishAsync(const Name& name, Buffer value, PublishCallback complete
   const auto ticket = m_worker->reservePublication(bytes);
   if (!ticket)
     NDN_THROW(std::runtime_error("SVS worker is closed or its publication limit was reached"));
-  const bool accepted = m_worker->post([this, name, value = std::move(value),
-                                        complete = std::move(complete), nodePrefix,
-                                        freshnessPeriod, mappingBlocks = std::move(mappingBlocks),
-                                        ticket]() mutable {
+  auto publish = [this, name, value = std::move(value), complete = std::move(complete),
+                  nodePrefix, freshnessPeriod, mappingBlocks = std::move(mappingBlocks),
+                  ticket]() mutable {
     SeqNo seqNo = 0;
     std::exception_ptr error;
     try {
@@ -241,12 +248,21 @@ SVSPubSub::publishAsync(const Name& name, Buffer value, PublishCallback complete
     }
     catch (...) {
       error = std::current_exception();
+      ++m_publicationsFailed;
     }
+    --m_publicationsOutstanding;
     m_worker->onFace([complete = std::move(complete), seqNo, error] { complete(seqNo, error); },
                      ticket);
-  }, ticket);
-  if (!accepted)
-    NDN_THROW(std::runtime_error("SVS worker closed before admitting publication"));
+  };
+  ++m_publicationsOutstanding;
+  try {
+    if (!m_worker->post(std::move(publish), ticket))
+      NDN_THROW(std::runtime_error("SVS worker closed before admitting publication"));
+  }
+  catch (...) {
+    --m_publicationsOutstanding;
+    throw;
+  }
 }
 
 SeqNo

@@ -166,6 +166,16 @@ public:
 
   using PublishCallback = std::function<void(SeqNo, std::exception_ptr)>;
 
+  struct PublicationPreparationStats
+  {
+    uint64_t failed = 0;
+    uint64_t cancelled = 0;
+    uint64_t outstanding = 0;
+  };
+
+  /** @brief Return the async publication outcomes and current pre-commit work. */
+  PublicationPreparationStats getPublicationPreparationStats() const noexcept;
+
   /** Submit an owned publication without blocking Face.
    *  Throws if admission fails. Once admitted, @p complete is called on Face with the
    *  committed sequence or with sequence zero and an error, unless the instance closes.
@@ -392,6 +402,9 @@ private:
   const SVSPubSubOptions m_opts;
   const SecurityOptions m_securityOptions;
   const std::shared_ptr<detail::Worker> m_worker;
+  std::atomic_uint64_t m_publicationsFailed{0};
+  std::atomic_uint64_t m_publicationsCancelled{0};
+  std::atomic_uint64_t m_publicationsOutstanding{0};
   SVSync m_svsync;
   ndn::Scheduler m_scheduler;
 

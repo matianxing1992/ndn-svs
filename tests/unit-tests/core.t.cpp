@@ -439,6 +439,7 @@ BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
   face.getIoContext().poll();
   const bool aStillBlocked = completed.empty();
   a.publishAsync("/fail", Buffer({4}), onComplete);
+  const auto outstanding = a.getPublicationPreparationStats().outstanding;
   release.set_value();
   callB.get();
   runIoUntil(face, [&] {
@@ -449,11 +450,16 @@ BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
   BOOST_REQUIRE(bFinished);
   BOOST_CHECK(heartbeat);
   BOOST_CHECK(aStillBlocked);
+  BOOST_CHECK_EQUAL(outstanding, 2);
   BOOST_REQUIRE_EQUAL(completed.size(), 2);
   BOOST_CHECK_EQUAL(completed[0].first, 1);
   BOOST_CHECK(!completed[0].second);
   BOOST_CHECK_EQUAL(completed[1].first, 0);
   BOOST_CHECK(completed[1].second);
+  const auto stats = a.getPublicationPreparationStats();
+  BOOST_CHECK_EQUAL(stats.failed, 1);
+  BOOST_CHECK_EQUAL(stats.cancelled, 0);
+  BOOST_CHECK_EQUAL(stats.outstanding, 0);
   BOOST_CHECK_EQUAL(a.getSVSync().getCore().getSeqNo(), 1);
   BOOST_REQUIRE(aCoreReady.wait_for(0s) == std::future_status::ready);
   const auto idA = aThread.get();
