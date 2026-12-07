@@ -212,6 +212,7 @@ private:
                                                 size_t maxPacketSize = ndn::MAX_NDN_PACKET_SIZE);
 
   void onDataInterest(const Interest& interest);
+  void configurePublicationFetch(size_t window, time::milliseconds lifetime);
   void fetchData(const NodeID& nid, BootstrapTime bootstrapTime, SeqNo seqNo,
                  const DataValidatedCallback& onValidated,
                  const DataValidationErrorCallback& onValidationFailed,
@@ -249,6 +250,7 @@ private:
   std::set<NodeID> m_localAliases;
   std::mutex m_publicationMutex;
   Fetcher m_fetcher;
+  time::milliseconds m_fetchInterestLifetime = 2_s;
 
   const UpdateCallback m_onUpdate;
 

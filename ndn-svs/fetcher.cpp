@@ -92,7 +92,7 @@ Fetcher::retry(QueuedInterest request)
 void
 Fetcher::processQueue()
 {
-  while (!m_interestQueue.empty() && m_pendingAttempts.size() < WINDOW_SIZE) {
+  while (!m_interestQueue.empty() && m_pendingAttempts.size() < m_windowSize) {
     auto attempt = std::move(m_interestQueue.front());
     m_interestQueue.pop_front();
     m_pendingAttempts.emplace(attempt->id, attempt);

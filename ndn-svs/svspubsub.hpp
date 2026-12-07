@@ -94,8 +94,23 @@ struct SVSPubSubOptions
    */
   bool useMappingPiggyback = false;
 
+  /** Maximum encoded size of MappingData added to a Sync Interest. */
+  size_t maxApplicationParametersSize = 4096;
+
   /** @brief Sync wire version and timing. This can override the legacy bootstrapTime. */
   SyncProtocolOptions syncProtocol;
+
+  /** Retries after the publication's initial fetch attempt. Negative retries indefinitely. */
+  int publicationFetchRetries = 2;
+  /** Retransmissions after an Interest timeout within one publication fetch attempt. */
+  int publicationFetchInnerRetries = 2;
+  /** Lifetime of a publication fetch Interest. */
+  time::milliseconds publicationFetchInterestLifetime = 500_ms;
+  /** Initial and maximum delays between publication fetch attempts. */
+  time::milliseconds publicationFetchFailureBackoff = 50_ms;
+  time::milliseconds publicationFetchMaxBackoff = 2_s;
+  /** Maximum number of concurrently active publication fetches. */
+  uint16_t publicationFetchWindow = 10;
 };
 
 /**
@@ -361,6 +376,8 @@ private:
     std::set<std::pair<uint32_t, uint64_t>> delivered;
     bool hasFaceWork = false;
     bool catchUpOnly = false;
+    int retriesRemaining = 0;
+    time::milliseconds nextBackoff{0};
   };
 
   std::vector<Subscription> getSubscriptions(const PublicationKey& publication, const Name& name);
@@ -403,6 +420,8 @@ private:
                          const std::shared_ptr<const void>& ticket);
 
   void fetchPublication(const PublicationKey& publication, int retries, int validationRetries);
+  void retryPublicationFetch(const PublicationKey& publication, uint64_t generation,
+                             int innerRetries, int validationRetries);
   void onSyncData(const Data& data, const PublicationKey& publication,
                   uint64_t generation, int retries, int validationRetries);
   void startSegments(const PublicationKey& publication, uint64_t generation,
@@ -417,7 +436,7 @@ private:
                std::optional<Data> packet, std::vector<Subscription> subscriptions,
                const Ticket& ticket);
   void retryLater(const PublicationKey& publication, const Ticket& ticket,
-                  std::function<void()> retry);
+                  time::milliseconds delay, std::function<void()> retry);
   void stopSegments(const PublicationKey& publication, const Ticket& ticket);
   void reportFetchError(const Name& name, const Ticket& ticket);
   void cleanUpFetch(const PublicationKey& publication);

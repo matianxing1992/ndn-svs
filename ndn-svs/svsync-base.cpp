@@ -217,6 +217,13 @@ SVSyncBase::onDataInterest(const Interest& interest)
 }
 
 void
+SVSyncBase::configurePublicationFetch(size_t window, time::milliseconds lifetime)
+{
+  m_fetcher.m_windowSize = window;
+  m_fetchInterestLifetime = lifetime;
+}
+
+void
 SVSyncBase::fetchData(const NodeID& nid,
                       const BootstrapTime& bootstrapTime,
                       const SeqNo& seqNo,
@@ -252,7 +259,7 @@ SVSyncBase::fetchData(const NodeID& nid, BootstrapTime bootstrapTime, SeqNo seqN
   Name interestName = getDataName(nid, bootstrapTime, seqNo);
   Interest interest(interestName);
   interest.setCanBePrefix(true);
-  interest.setInterestLifetime(2_s);
+  interest.setInterestLifetime(m_fetchInterestLifetime);
 
   m_fetcher.submit(interest,
                    [this, onValidated, ticket] (const Interest&, const Data& data) {

@@ -166,6 +166,13 @@ public:
    */
   void updateSeqNo(const SeqNo& seq, const NodeID& nid = EMPTY_NODE_ID);
 
+  /**
+   * @brief Coalesce local publication announcements into one signed Sync per window.
+   * @details Applies when scheduling a new announcement. Publications still update the
+   * state vector immediately. Periodic and received-Sync responses retain their timers.
+   */
+  void setSyncInterestBatching(bool enabled, time::milliseconds window = time::milliseconds(5));
+
   /// @brief Get all the nodeIDs
   std::set<NodeID> getNodeIds() const;
 
@@ -345,6 +352,7 @@ private:
   bool m_receiveExtraOnWorker = false;
   bool m_getExtraOnWorker = false;
   bool m_sendRequested = false;
+  time::milliseconds m_publicationBatchWindow{0};
   std::deque<ReceivedSync> m_validatedSync;
   uint64_t m_sendGeneration = 0;
   uint64_t m_timerGeneration = 0;
@@ -375,6 +383,7 @@ private:
 
   ndn::Scheduler m_scheduler;
   scheduler::ScopedEventId m_retxEvent;
+  scheduler::ScopedEventId m_publicationSyncEvent;
   scheduler::ScopedEventId m_registrationFailureEvent;
 };
 

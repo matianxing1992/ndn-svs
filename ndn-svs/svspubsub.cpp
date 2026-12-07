@@ -162,6 +162,13 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
                       options.syncProtocol.version)
   , m_notificationMappingList(EMPTY_NAME, options.syncProtocol.version)
 {
+  if (m_opts.publicationFetchInterestLifetime <= 0_ms ||
+      m_opts.publicationFetchFailureBackoff < 0_ms ||
+      m_opts.publicationFetchMaxBackoff < m_opts.publicationFetchFailureBackoff) {
+    NDN_THROW(std::invalid_argument("invalid SVS publication fetch timing"));
+  }
+  m_svsync.configurePublicationFetch(std::max<size_t>(1, m_opts.publicationFetchWindow),
+                                     m_opts.publicationFetchInterestLifetime);
   auto& core = m_svsync.getCore();
   core.m_admitUpdate = [this] { return m_updates.size() < Fetcher::WINDOW_SIZE; };
   core.m_onWorkerUpdate = [this] (std::vector<MissingDataInfo> info, Ticket ticket) {
@@ -674,7 +681,7 @@ SVSPubSub::drainUpdates()
       auto& range = update.ranges[i];
       while (!range.done && range.pendingMappings == 0 && !range.waitingForFilter &&
              remaining != 0) {
-        if (m_fetches.size() >= Fetcher::WINDOW_SIZE)
+        if (m_fetches.size() >= std::max<size_t>(1, m_opts.publicationFetchWindow))
           return;
         --remaining;
         if (!processNext(update, i))
@@ -769,7 +776,15 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
       auto& fetch = m_fetches.emplace(
         publication, Fetch{std::move(subscriptions), update.ticket, 0, {}}).first->second;
       fetch.catchUpOnly = isCatchUp;
-      fetchPublication(publication, m_opts.dataRetries, m_securityOptions.nRetriesOnValidationFail);
+      const SVSPubSubOptions defaults;
+      const bool legacyRetries = m_opts.dataRetries != defaults.dataRetries &&
+        m_opts.publicationFetchRetries == defaults.publicationFetchRetries &&
+        m_opts.publicationFetchInnerRetries == defaults.publicationFetchInnerRetries;
+      fetch.retriesRemaining = legacyRetries ? 0 : m_opts.publicationFetchRetries;
+      fetch.nextBackoff = m_opts.publicationFetchFailureBackoff;
+      const auto innerRetries = legacyRetries ? m_opts.dataRetries :
+                                               m_opts.publicationFetchInnerRetries;
+      fetchPublication(publication, innerRetries, m_securityOptions.nRetriesOnValidationFail);
     }
     else if (isCatchUp || existing->second.catchUpOnly) {
       auto& fetch = existing->second;
@@ -913,14 +928,40 @@ SVSPubSub::fetchPublication(const PublicationKey& publication, int retries, int 
   auto& fetch = m_fetches.at(publication);
   const auto generation = fetch.generation = ++m_fetchGeneration;
   const auto& [node, epoch, seq] = publication;
-  auto onFailure = [this, publication, generation] (auto&&...) {
+  auto onValidationFailure = [this, publication, generation] (auto&&...) {
     if (isCurrent(publication, generation))
       failFetch(publication);
+  };
+  auto onTimeout = [this, publication, generation, retries, validationRetries] (const Interest&) {
+    retryPublicationFetch(publication, generation, retries, validationRetries);
   };
   m_svsync.fetchData(node, epoch, seq,
     [this, publication, generation, retries, validationRetries] (const Data& data) {
       onSyncData(data, publication, generation, retries, validationRetries);
-    }, onFailure, onFailure, retries, fetch.ticket, m_subscriptionScope);
+    }, onValidationFailure, onTimeout, retries, fetch.ticket, m_subscriptionScope);
+}
+
+void
+SVSPubSub::retryPublicationFetch(const PublicationKey& publication, uint64_t generation,
+                                 int innerRetries, int validationRetries)
+{
+  if (!isCurrent(publication, generation))
+    return;
+  auto& fetch = m_fetches.at(publication);
+  if (fetch.retriesRemaining == 0) {
+    failFetch(publication);
+    return;
+  }
+  if (fetch.retriesRemaining > 0)
+    --fetch.retriesRemaining;
+  const auto delay = fetch.nextBackoff;
+  fetch.nextBackoff += std::min(delay, m_opts.publicationFetchMaxBackoff - delay);
+  const auto next = fetch.generation = ++m_fetchGeneration;
+  retryLater(publication, fetch.ticket, delay, [this, publication, next, innerRetries,
+                                               validationRetries] {
+    if (isCurrent(publication, next))
+      fetchPublication(publication, innerRetries, validationRetries);
+  });
 }
 
 bool
@@ -992,7 +1033,8 @@ SVSPubSub::onSyncData(const Data& firstData, const PublicationKey& publication, 
             return;
           }
           const auto next = m_fetches.at(publication).generation = ++m_fetchGeneration;
-          retryLater(publication, ticket, [this, publication, next, retries, validationRetries] {
+          const auto delay = time::milliseconds(m_securityOptions.millisBeforeRetryOnValidationFail);
+          retryLater(publication, ticket, delay, [this, publication, next, retries, validationRetries] {
             if (isCurrent(publication, next))
               fetchPublication(publication, retries, validationRetries - 1);
           });
@@ -1022,7 +1064,9 @@ SVSPubSub::startSegments(const PublicationKey& publication, uint64_t generation,
   auto validator = std::make_shared<security::Validator>(
     std::make_unique<PublicationPolicy>(m_worker, m_securityOptions, innerName),
     std::make_unique<security::CertificateFetcherOffline>());
-  auto fetcher = ndn::SegmentFetcher::start(m_face, interest, *validator);
+  ndn::SegmentFetcher::Options segmentOptions;
+  segmentOptions.interestLifetime = m_opts.publicationFetchInterestLifetime;
+  auto fetcher = ndn::SegmentFetcher::start(m_face, interest, *validator, segmentOptions);
   m_segmentFetchers[publication] = fetcher;
 
   // Signal handlers are serialized by Face. A terminal signal ends this transport attempt.
@@ -1061,11 +1105,9 @@ SVSPubSub::startSegments(const PublicationKey& publication, uint64_t generation,
                       ticket, code] {
         if (!isCurrent(publication, generation))
           return;
-        if (code == ndn::SegmentFetcher::INTEREST_TIMEOUT && retries != 0) {
-          const auto next = m_fetches.at(publication).generation = ++m_fetchGeneration;
+        if (code == ndn::SegmentFetcher::INTEREST_TIMEOUT) {
           stopSegments(publication, ticket);
-          onSyncData(firstData, publication, next, retries > 0 ? retries - 1 : retries,
-                     validationRetries);
+          retryPublicationFetch(publication, generation, retries, validationRetries);
         }
         else if (code == ndn::SegmentFetcher::SEGMENT_VALIDATION_FAIL && validationRetries > 0) {
           auto& fetch = m_fetches.at(publication);
@@ -1075,8 +1117,9 @@ SVSPubSub::startSegments(const PublicationKey& publication, uint64_t generation,
           }
           const auto next = fetch.generation = ++m_fetchGeneration;
           stopSegments(publication, ticket);
-          retryLater(publication, ticket, [this, publication, next, firstData, retries,
-                                           validationRetries] {
+          const auto delay = time::milliseconds(m_securityOptions.millisBeforeRetryOnValidationFail);
+          retryLater(publication, ticket, delay, [this, publication, next, firstData, retries,
+                                                  validationRetries] {
             onSyncData(firstData, publication, next, retries, validationRetries - 1);
           });
         }
@@ -1165,10 +1208,9 @@ SVSPubSub::deliver(const PublicationKey& publication, Name name, Buffer value,
 
 void
 SVSPubSub::retryLater(const PublicationKey& publication, const Ticket& ticket,
-                      std::function<void()> retry)
+                      time::milliseconds delay, std::function<void()> retry)
 {
   m_fetches.at(publication).hasFaceWork = true;
-  const auto delay = time::milliseconds(m_securityOptions.millisBeforeRetryOnValidationFail);
   m_worker->onFace([this, publication, ticket, delay, retry = std::move(retry)] {
     auto event = m_scheduler.schedule(delay, [this, publication, ticket, retry] {
       m_fetchRetryEvents.erase(publication);
@@ -1250,7 +1292,9 @@ SVSPubSub::onGetExtraData(const VersionVector& vv)
     return {};
   if (pending.empty())
     m_notificationMappingList.nodeId = EMPTY_NAME;
-  return copy.encode();
+  auto block = copy.encode();
+  // Mappings omitted here can still be fetched by their own names.
+  return block.size() <= m_opts.maxApplicationParametersSize ? std::move(block) : Block{};
 }
 
 void

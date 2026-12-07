@@ -626,11 +626,31 @@ SVSyncCore::updateSeqNo(const SeqNo& seq, const NodeID& nid)
   }
 
   if (!std::exchange(m_sendRequested, true)) {
-    m_worker->post([this] {
+    auto announce = [this] {
       m_sendRequested = false;
       retxSyncInterest(true);
-    }, m_timerTicket);
+    };
+    if (m_publicationBatchWindow > 0_ms) {
+      m_worker->onFace([this, window = m_publicationBatchWindow, announce] {
+        m_publicationSyncEvent = m_scheduler.schedule(window, [this, announce] {
+          m_worker->post(announce, m_timerTicket);
+        });
+      }, m_timerTicket);
+    }
+    else {
+      m_worker->post(std::move(announce), m_timerTicket);
+    }
   }
+}
+
+void
+SVSyncCore::setSyncInterestBatching(bool enabled, time::milliseconds window)
+{
+  if (window < 0_ms)
+    NDN_THROW(std::invalid_argument("negative publication sync batching window"));
+  m_worker->call([this, enabled, window] {
+    m_publicationBatchWindow = enabled ? window : 0_ms;
+  });
 }
 
 void

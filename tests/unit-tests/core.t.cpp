@@ -276,6 +276,63 @@ BOOST_AUTO_TEST_CASE(ProducerCatchUpUsesObservedSync)
   }
 }
 
+BOOST_AUTO_TEST_CASE(PublicationFetchHonorsWindowLifetimeAndBackoff)
+{
+  boost::asio::io_context io;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  DummyClientFace producer(io, faceOptions), consumer(io, faceOptions);
+  const Name group("/fetch-options");
+  const Name node("/producer");
+  SVSPubSubOptions options;
+  options.bootstrapTime = 100;
+  options.publicationFetchWindow = 1;
+  options.publicationFetchInterestLifetime = 35_ms;
+  options.publicationFetchInnerRetries = 1;
+  options.publicationFetchRetries = 1;
+  options.publicationFetchFailureBackoff = 60_ms;
+  options.publicationFetchMaxBackoff = 80_ms;
+  SVSPubSub source(group, node, producer, [] (const auto&) {}, options);
+  SVSPubSub target(group, "/consumer", consumer, [] (const auto&) {}, options);
+  const auto first = source.getSVSync().getDataName(node, 100, 1);
+  const auto second = source.getSVSync().getDataName(node, 100, 2);
+  std::vector<Name> interests;
+  std::vector<time::steady_clock::time_point> firstAttempts;
+  std::set<Name> permitted;
+  producer.onSendInterest.connect([&] (const Interest& interest) {
+    if (group.isPrefixOf(interest.getName()))
+      consumer.receive(interest);
+  });
+  producer.onSendData.connect([&] (const Data& data) {
+    if (permitted.count(data.getName()) != 0)
+      consumer.receive(data);
+  });
+  consumer.onSendInterest.connect([&] (const Interest& interest) {
+    const auto& name = interest.getName();
+    if (name != first && name != second)
+      return;
+    interests.push_back(name);
+    BOOST_CHECK_EQUAL(interest.getInterestLifetime(), 35_ms);
+    if (name == first) {
+      firstAttempts.push_back(time::steady_clock::now());
+      if (firstAttempts.size() <= 2)
+        return;
+    }
+    permitted.insert(name);
+    producer.receive(interest);
+  });
+  std::vector<SeqNo> delivered;
+  target.subscribeToProducer(node, [&] (const auto& item) { delivered.push_back(item.seqNo); });
+  BOOST_REQUIRE_EQUAL(source.publish("/one", Buffer{1}), 1);
+  BOOST_REQUIRE_EQUAL(source.publish("/two", Buffer{2}), 2);
+  runIoUntil(consumer, [&] { return delivered.size() == 2; });
+  BOOST_REQUIRE_EQUAL(delivered.size(), 2);
+  const std::vector<Name> expected{first, first, first, second};
+  BOOST_CHECK_EQUAL_COLLECTIONS(interests.begin(), interests.end(), expected.begin(), expected.end());
+  BOOST_REQUIRE_EQUAL(firstAttempts.size(), 3);
+  BOOST_CHECK(firstAttempts[2] - firstAttempts[1] >= 75_ms);
+}
+
 
 BOOST_FIXTURE_TEST_CASE(MergeStateVector, CoreFixture)
 {
@@ -567,6 +624,37 @@ BOOST_AUTO_TEST_CASE(ReservedPublicationSequenceSurvivesMixedCallers)
   face.getIoContext().restart();
   face.getIoContext().run_for(20ms);
   BOOST_CHECK(!completedAfterClose);
+}
+
+BOOST_AUTO_TEST_CASE(PublicationSyncBatchAnnouncesLatestSequence)
+{
+  boost::asio::io_context io;
+  DummyClientFace::Options options;
+  options.enableRegistrationReply = true;
+  DummyClientFace face(io, options);
+  SVSyncCore core(face, "/batch", [] (const auto&) {}, SecurityOptions::DEFAULT, "/node", 100);
+  runIoUntil(face, [&] { return !face.sentInterests.empty(); });
+  BOOST_REQUIRE(!face.sentInterests.empty());
+
+  face.sentInterests.clear();
+  core.setSyncInterestBatching(true, time::milliseconds(75));
+  core.updateSeqNo(1);
+  core.updateSeqNo(2);
+  core.updateSeqNo(3);
+  BOOST_CHECK_EQUAL(core.getSeqNo(), 3);
+  io.restart();
+  io.poll();
+  BOOST_CHECK(face.sentInterests.empty());
+
+  runIoUntil(face, [&] { return !face.sentInterests.empty(); });
+  BOOST_REQUIRE_EQUAL(face.sentInterests.size(), 1);
+  auto params = face.sentInterests.front().getApplicationParameters();
+  params.parse();
+  const Data data(params.get(ndn::tlv::Data));
+  auto content = data.getContent();
+  content.parse();
+  const VersionVector announced(content.get(ndn::svs::tlv::StateVector));
+  BOOST_CHECK_EQUAL(announced.get("/node", 100), 3);
 }
 
 BOOST_AUTO_TEST_CASE(PublicationNameIncludesSessionAndTypedSequence)

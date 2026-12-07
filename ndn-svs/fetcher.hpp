@@ -78,6 +78,7 @@ private:
 
   uint64_t m_interestIdCounter = 0;
   static constexpr size_t WINDOW_SIZE = 10;
+  size_t m_windowSize = WINDOW_SIZE;
 
   struct QueuedInterest
   {
