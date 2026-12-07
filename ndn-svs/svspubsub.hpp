@@ -262,23 +262,27 @@ private:
   using PublicationKey = std::tuple<Name, BootstrapTime, SeqNo>;
   using Ticket = std::shared_ptr<const void>;
 
-  struct PendingUpdate
+  struct PendingRange
   {
-    PendingUpdate(std::vector<MissingDataInfo> info, Ticket work)
-      : ranges(std::move(info))
-      , ticket(std::move(work))
+    explicit PendingRange(const MissingDataInfo& info)
+      : info(info)
     {
     }
 
-    std::vector<MissingDataInfo> ranges;
-    Ticket ticket;
-    size_t index = 0;
+    MissingDataInfo info;
     SeqNo next = 0;
     size_t pendingMappings = 0;
     std::set<SeqNo> missingMappings;
     bool waitingForFilter = false;
     std::optional<std::pair<MappingEntryPair, bool>> filterResult;
-    bool notified = false;
+    bool done = false;
+  };
+
+  struct PendingUpdate
+  {
+    Ticket ticket;
+    std::vector<PendingRange> ranges;
+    size_t remaining;
   };
 
   struct Fetch
@@ -294,10 +298,11 @@ private:
   void updateCallbackInternal(std::vector<MissingDataInfo> info, Ticket ticket);
   void drainUpdates();
   void scheduleUpdates();
-  PendingUpdate* findUpdate(const Ticket& ticket);
-  bool processNext(PendingUpdate& update);
-  void queryMappings(PendingUpdate& update, const MissingDataInfo& range);
-  bool filterMapping(PendingUpdate& update, const MappingEntryPair& mapping);
+  PendingRange* findRange(const Ticket& ticket, size_t index);
+  bool processNext(PendingUpdate& update, size_t index);
+  void queryMappings(PendingRange& range, const Ticket& ticket, size_t index);
+  bool filterMapping(PendingRange& range, const MappingEntryPair& mapping,
+                     const Ticket& ticket, size_t index);
 
   Block onGetExtraData(const VersionVector& vv);
 
@@ -351,7 +356,7 @@ private:
   Face& m_face;
   const Name m_syncPrefix;
   const Name m_dataPrefix;
-  const UpdateCallback m_onUpdate;
+  const std::shared_ptr<UpdateCallback> m_onUpdate;
   const SVSPubSubOptions m_opts;
   const SecurityOptions m_securityOptions;
   const std::shared_ptr<detail::Worker> m_worker;
@@ -373,6 +378,8 @@ private:
   std::vector<Subscription> m_prefixSubscriptions;
 
   std::deque<PendingUpdate> m_updates;
+  Fetcher::Scope m_subscriptionScope = 1;
+  size_t m_mappingQueries = 0;
   bool m_updateScheduled = false;
   uint64_t m_fetchGeneration = 0;
   std::map<PublicationKey, Fetch> m_fetches;

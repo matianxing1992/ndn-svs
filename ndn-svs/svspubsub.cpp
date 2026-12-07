@@ -140,14 +140,14 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
   : m_face(face)
   , m_syncPrefix(syncPrefix)
   , m_dataPrefix(nodePrefix)
-  , m_onUpdate(std::move(updateCallback))
+  , m_onUpdate(std::make_shared<UpdateCallback>(std::move(updateCallback)))
   , m_opts(options)
   , m_securityOptions(securityOptions)
   , m_worker(std::make_shared<detail::Worker>(face.getIoContext()))
   , m_svsync(syncPrefix,
              nodePrefix,
              face,
-             m_onUpdate,
+             *m_onUpdate,
              securityOptions,
              options.dataStore,
              options.bootstrapTime,
@@ -161,7 +161,8 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
     updateCallbackInternal(std::move(info), std::move(ticket));
   };
   if (m_opts.useMappingPiggyback) {
-    core.m_getExtraBlock = std::bind(&SVSPubSub::onGetExtraData, this, _1);
+    core.m_getExtraBlock = std::make_shared<SVSyncCore::GetExtraBlockCallback>(
+      std::bind(&SVSPubSub::onGetExtraData, this, _1));
     core.m_getExtraOnWorker = true;
   }
   core.m_recvExtraBlock = std::bind(&SVSPubSub::onRecvExtraData, this, _1, _2);
@@ -197,7 +198,30 @@ SVSPubSub::publishAsync(const Name& name, Buffer value, PublishCallback complete
 {
   if (!complete)
     NDN_THROW(std::invalid_argument("publishAsync requires a completion callback"));
-  const auto ticket = m_worker->require(value.size());
+  size_t bytes = value.capacity();
+  auto countBytes = [&] (size_t size) {
+    if (size > std::numeric_limits<size_t>::max() - bytes)
+      NDN_THROW(std::length_error("SVS publication size overflow"));
+    bytes += size;
+  };
+  encoding::EncodingEstimator estimator;
+  countBytes(name.wireEncode(estimator));
+  countBytes(nodePrefix.wireEncode(estimator));
+  countBytes(mappingBlocks.capacity() * sizeof(Block));
+  auto countBlock = [&] (const auto& self, const Block& block) -> void {
+    if (auto buffer = block.getBuffer())
+      countBytes(buffer->size());
+    else {
+      countBytes(block.elements().capacity() * sizeof(Block));
+      for (const auto& child : block.elements())
+        self(self, child);
+    }
+  };
+  for (const auto& block : mappingBlocks)
+    countBlock(countBlock, block);
+  const auto ticket = m_worker->reservePublication(bytes);
+  if (!ticket)
+    NDN_THROW(std::runtime_error("SVS worker is closed or its publication limit was reached"));
   const bool accepted = m_worker->post([this, name, value = std::move(value),
                                         complete = std::move(complete), nodePrefix,
                                         freshnessPeriod, mappingBlocks = std::move(mappingBlocks),
@@ -403,6 +427,7 @@ void
 SVSPubSub::unsubscribe(uint32_t handle)
 {
   m_worker->call([&] {
+    const bool hadSubscriptions = !m_producerSubscriptions.empty() || !m_prefixSubscriptions.empty();
     auto remove = [handle] (std::vector<Subscription>& subscriptions) {
       auto sub = std::find_if(subscriptions.begin(), subscriptions.end(), [handle] (const auto& s) {
         return s.id == handle;
@@ -414,12 +439,16 @@ SVSPubSub::unsubscribe(uint32_t handle)
     };
     remove(m_producerSubscriptions);
     remove(m_prefixSubscriptions);
-    if (m_producerSubscriptions.empty() && m_prefixSubscriptions.empty()) {
+    if (hadSubscriptions && m_producerSubscriptions.empty() && m_prefixSubscriptions.empty()) {
+      m_mappingProvider.m_fetcher.cancel(m_subscriptionScope);
+      m_svsync.m_fetcher.cancel(m_subscriptionScope);
+      ++m_subscriptionScope;
+      m_updates.clear();
+      m_mappingQueries = 0;
       while (!m_fetches.empty()) {
         auto publication = m_fetches.begin()->first;
         cleanUpFetch(publication);
       }
-      scheduleUpdates();
     }
   });
 }
@@ -427,8 +456,15 @@ SVSPubSub::unsubscribe(uint32_t handle)
 void
 SVSPubSub::updateCallbackInternal(std::vector<MissingDataInfo> info, Ticket ticket)
 {
-  m_updates.emplace_back(std::move(info), std::move(ticket));
-  scheduleUpdates();
+  if (!m_producerSubscriptions.empty() || !m_prefixSubscriptions.empty()) {
+    PendingUpdate update{ticket, {}, info.size()};
+    update.ranges.reserve(info.size());
+    for (const auto& range : info)
+      update.ranges.emplace_back(range);
+    m_updates.push_back(std::move(update));
+    scheduleUpdates();
+  }
+  m_worker->onFace([callback = m_onUpdate, info = std::move(info)] { (*callback)(info); }, ticket);
 }
 
 void
@@ -446,42 +482,35 @@ void
 SVSPubSub::drainUpdates()
 {
   size_t remaining = Fetcher::WINDOW_SIZE;
-  while (!m_updates.empty() && remaining != 0) {
-    auto& update = m_updates.front();
-    if (m_producerSubscriptions.empty() && m_prefixSubscriptions.empty())
-      update.index = update.ranges.size();
-
-    bool blocked = false;
-    while (update.index < update.ranges.size() && remaining != 0) {
-      --remaining;
-      if (!processNext(update)) {
-        blocked = true;
-        break;
+  for (auto it = m_updates.begin(); it != m_updates.end() && remaining != 0;) {
+    auto& update = *it;
+    for (size_t i = 0; i < update.ranges.size() && remaining != 0; ++i) {
+      auto& range = update.ranges[i];
+      while (!range.done && range.pendingMappings == 0 && !range.waitingForFilter &&
+             remaining != 0) {
+        if (m_fetches.size() >= Fetcher::WINDOW_SIZE)
+          return;
+        --remaining;
+        if (!processNext(update, i))
+          break;
       }
     }
-    if (!update.notified) {
-      update.notified = true;
-      m_worker->onFace([callback = m_onUpdate, info = update.ranges] { callback(info); },
-                       update.ticket);
-    }
-    if (blocked)
-      return;
-    if (update.index == update.ranges.size())
-      m_updates.pop_front();
+    if (update.remaining == 0)
+      it = m_updates.erase(it);
+    else
+      ++it;
   }
-  scheduleUpdates();
+  if (remaining == 0)
+    scheduleUpdates();
 }
 
 bool
-SVSPubSub::processNext(PendingUpdate& update)
+SVSPubSub::processNext(PendingUpdate& update, size_t index)
 {
-  if (update.pendingMappings != 0 || update.waitingForFilter ||
-      m_fetches.size() >= Fetcher::WINDOW_SIZE)
-    return false;
-
-  const auto& range = update.ranges[update.index];
-  if (update.next == 0) {
-    update.next = range.low;
+  auto& pending = update.ranges[index];
+  const auto& range = pending.info;
+  if (pending.next == 0) {
+    pending.next = range.low;
     const bool prefetch = std::any_of(m_producerSubscriptions.begin(), m_producerSubscriptions.end(),
                                      [&] (const auto& sub) {
       return sub.prefetch && sub.prefix.isPrefixOf(range.nodeId);
@@ -489,12 +518,13 @@ SVSPubSub::processNext(PendingUpdate& update)
     if (prefetch && range.high != std::numeric_limits<SeqNo>::max()) {
       if (auto ticket = m_worker->reserve()) {
         m_svsync.fetchData(range.nodeId, range.bootstrapTime, range.high + 1,
-                           [] (const Data&) {}, [] (auto&&...) {}, [] (auto&&...) {}, 0, ticket);
+                           [] (const Data&) {}, [] (auto&&...) {}, [] (auto&&...) {},
+                           0, ticket, m_subscriptionScope);
       }
     }
   }
 
-  const PublicationKey publication(range.nodeId, range.bootstrapTime, update.next);
+  const PublicationKey publication(range.nodeId, range.bootstrapTime, pending.next);
   std::vector<Subscription> subscriptions;
   for (const auto& sub : m_producerSubscriptions) {
     if (sub.prefix.isPrefixOf(range.nodeId))
@@ -503,20 +533,20 @@ SVSPubSub::processNext(PendingUpdate& update)
 
   if (!m_prefixSubscriptions.empty() &&
       (subscriptions.empty() || m_opts.mappingFilter || m_opts.maxPubAge > 0_ms) &&
-      update.missingMappings.count(update.next) == 0) {
+      pending.missingMappings.count(pending.next) == 0) {
     std::optional<MappingEntryPair> mapping;
     try {
-      mapping = m_mappingProvider.getMapping(range.nodeId, range.bootstrapTime, update.next);
+      mapping = m_mappingProvider.getMapping(range.nodeId, range.bootstrapTime, pending.next);
     }
     catch (const std::out_of_range&) {
-      queryMappings(update, range);
+      if (m_mappingQueries < Fetcher::WINDOW_SIZE)
+        queryMappings(pending, update.ticket, index);
       return false;
     }
 
-    if (!filterMapping(update, *mapping))
+    if (!filterMapping(pending, *mapping, update.ticket, index))
       return false;
-    const bool accepted = !update.filterResult || update.filterResult->second;
-    update.filterResult.reset();
+    const bool accepted = !pending.filterResult || pending.filterResult->second;
 
     bool isRecent = true;
     if (m_opts.maxPubAge > 0_ms) {
@@ -546,69 +576,70 @@ SVSPubSub::processNext(PendingUpdate& update)
     fetchPublication(publication, m_opts.dataRetries, m_securityOptions.nRetriesOnValidationFail);
   }
 
-  update.filterResult.reset();
-  update.missingMappings.erase(update.next);
-  if (update.next == range.high) {
-    ++update.index;
-    update.next = 0;
+  pending.filterResult.reset();
+  pending.missingMappings.erase(pending.next);
+  if (pending.next == range.high) {
+    pending.done = true;
+    --update.remaining;
   }
   else {
-    ++update.next;
+    ++pending.next;
   }
   return true;
 }
 
 void
-SVSPubSub::queryMappings(PendingUpdate& update, const MissingDataInfo& range)
+SVSPubSub::queryMappings(PendingRange& range, const Ticket& ticket, size_t index)
 {
-  auto query = range;
-  query.low = update.next;
-  query.high = query.low + std::min<SeqNo>(range.high - query.low, 10);
-  update.pendingMappings = query.high - query.low + 1;
+  auto query = range.info;
+  query.low = range.next;
+  query.high = query.low + std::min<SeqNo>(query.high - query.low, 10);
+  range.pendingMappings = query.high - query.low + 1;
+  ++m_mappingQueries;
 
-  auto ticket = update.ticket;
-  m_mappingProvider.fetchMappings(query, [this, ticket] (const MappingList& list) {
-    auto* update = findUpdate(ticket);
-    if (update && (update->pendingMappings -= list.pairs.size()) == 0)
+  auto complete = [this] (PendingRange& range, size_t count) {
+    if ((range.pendingMappings -= count) == 0) {
+      --m_mappingQueries;
       scheduleUpdates();
-  }, [this, ticket] (const Interest& interest) {
-    auto* update = findUpdate(ticket);
-    if (!update)
+    }
+  };
+  m_mappingProvider.fetchMappings(query, [this, ticket, index, complete] (const MappingList& list) {
+    if (auto* range = findRange(ticket, index))
+      complete(*range, list.pairs.size());
+  }, [this, ticket, index, complete] (const Interest& interest) {
+    auto* range = findRange(ticket, index);
+    if (!range)
       return;
     auto failed = m_mappingProvider.parseMappingQueryDataName(interest.getName());
-    update->pendingMappings -= failed.high - failed.low + 1;
     for (SeqNo seq = failed.low;; ++seq) {
-      update->missingMappings.insert(seq);
+      range->missingMappings.insert(seq);
       if (seq == failed.high)
         break;
     }
     reportFetchError(interest.getName(), ticket);
-    if (update->pendingMappings == 0)
-      scheduleUpdates();
-  }, m_opts.mappingRetries, true, ticket);
+    complete(*range, failed.high - failed.low + 1);
+  }, m_opts.mappingRetries, true, ticket, m_subscriptionScope);
 }
 
-SVSPubSub::PendingUpdate*
-SVSPubSub::findUpdate(const Ticket& ticket)
+SVSPubSub::PendingRange*
+SVSPubSub::findRange(const Ticket& ticket, size_t index)
 {
-  if (m_updates.empty())
-    return nullptr;
-  auto& update = m_updates.front();
   // Tickets alias the same admission state but own distinct credits.
-  if (ticket.owner_before(update.ticket) || update.ticket.owner_before(ticket))
-    return nullptr;
-  return &update;
+  auto update = std::find_if(m_updates.begin(), m_updates.end(), [&] (const auto& update) {
+    return !ticket.owner_before(update.ticket) && !update.ticket.owner_before(ticket);
+  });
+  return update == m_updates.end() ? nullptr : &update->ranges[index];
 }
 
 bool
-SVSPubSub::filterMapping(PendingUpdate& update, const MappingEntryPair& mapping)
+SVSPubSub::filterMapping(PendingRange& range, const MappingEntryPair& mapping,
+                        const Ticket& ticket, size_t index)
 {
-  if (!m_opts.mappingFilter || (update.filterResult && update.filterResult->first == mapping))
+  if (!m_opts.mappingFilter || (range.filterResult && range.filterResult->first == mapping))
     return true;
 
-  update.waitingForFilter = true;
-  const auto ticket = update.ticket;
-  m_worker->onFace([this, worker = m_worker, filter = m_opts.mappingFilter, mapping, ticket] {
+  range.waitingForFilter = true;
+  m_worker->onFace([this, worker = m_worker, filter = m_opts.mappingFilter, mapping, ticket, index] {
     bool accepted = false;
     std::exception_ptr error;
     try {
@@ -617,10 +648,10 @@ SVSPubSub::filterMapping(PendingUpdate& update, const MappingEntryPair& mapping)
     catch (...) {
       error = std::current_exception();
     }
-    worker->post([this, ticket, mapping, accepted] {
-      if (auto* update = findUpdate(ticket)) {
-        update->waitingForFilter = false;
-        update->filterResult.emplace(mapping, accepted);
+    worker->post([this, ticket, index, mapping, accepted] {
+      if (auto* range = findRange(ticket, index)) {
+        range->waitingForFilter = false;
+        range->filterResult.emplace(mapping, accepted);
         scheduleUpdates();
       }
     }, ticket);
@@ -679,7 +710,7 @@ SVSPubSub::fetchPublication(const PublicationKey& publication, int retries, int 
   m_svsync.fetchData(node, epoch, seq,
     [this, publication, generation, retries, validationRetries] (const Data& data) {
       onSyncData(data, publication, generation, retries, validationRetries);
-    }, onFailure, onFailure, retries, fetch.ticket);
+    }, onFailure, onFailure, retries, fetch.ticket, m_subscriptionScope);
 }
 
 bool

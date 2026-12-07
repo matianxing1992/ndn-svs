@@ -246,6 +246,9 @@ MappingProvider::replyToMappingQuery(const Interest& interest,
     return;
   }
 
+  if (m_localNodes.count(query.nodeId) == 0)
+    return;
+
   MappingList queryResponse(query.nodeId);
 
   for (SeqNo i = query.low;; ++i) {
@@ -311,7 +314,8 @@ MappingProvider::fetchNameMapping(const MissingDataInfo& info,
 void
 MappingProvider::fetchMappings(const MissingDataInfo& info, const MappingListCallback& onValidated,
                                const TimeoutCallback& onTimeout, int nRetries, bool onWorker,
-                               const std::shared_ptr<const void>& ticket)
+                               const std::shared_ptr<const void>& ticket,
+                               Fetcher::Scope scope)
 {
   Interest interest(getMappingQueryDataName(info));
   interest.setCanBePrefix(false);
@@ -324,7 +328,7 @@ MappingProvider::fetchMappings(const MissingDataInfo& info, const MappingListCal
       m_worker->onFace([onTimeout, request] { onTimeout(request); }, ticket);
   };
   auto onFailure = [this, onValidated, onTimeout, notifyFailure, interest, info, nRetries,
-                    onWorker, ticket] (const Interest&) {
+                    onWorker, ticket, scope] (const Interest&) {
     if (info.low == info.high) {
       notifyFailure(interest);
       return;
@@ -334,9 +338,9 @@ MappingProvider::fetchMappings(const MissingDataInfo& info, const MappingListCal
     auto right = info;
     left.high = info.low + (info.high - info.low) / 2;
     right.low = left.high + 1;
-    fetchMappings(left, onValidated, onTimeout, nRetries, onWorker, ticket);
+    fetchMappings(left, onValidated, onTimeout, nRetries, onWorker, ticket, scope);
     if (auto rightTicket = m_worker->reserve()) {
-      fetchMappings(right, onValidated, onTimeout, nRetries, onWorker, rightTicket);
+      fetchMappings(right, onValidated, onTimeout, nRetries, onWorker, rightTicket, scope);
     }
     else {
       notifyFailure(Interest(getMappingQueryDataName(right)));
@@ -387,7 +391,7 @@ MappingProvider::fetchMappings(const MissingDataInfo& info, const MappingListCal
   m_fetcher.submit(interest, std::bind(onDataValidated, _2), std::bind(onFailure, _1),
                    onFailure, info.low == info.high ? nRetries : 0,
                    [notifyFailure, interest] (auto&&...) { notifyFailure(interest); },
-                   true, ticket);
+                   true, ticket, scope);
 }
 
 Name
@@ -409,9 +413,8 @@ MappingProvider::parseMappingQueryDataName(const Name& name)
     NDN_THROW(std::invalid_argument("invalid SVS-PS Mapping query name"));
   const NodeID node = name.getPrefix(-4 - m_syncPrefix.size());
   const Name expectedPrefix = Name(node).append(m_syncPrefix);
-  const bool hasValidPrefix =
-    m_interestFilters.count(node) != 0 && name.getPrefix(expectedPrefix.size()) == expectedPrefix;
-  const bool hasValidSuffix = hasValidPrefix && name.get(-3) == Name::Component("MAPPING") &&
+  const bool hasValidPrefix = name.getPrefix(expectedPrefix.size()) == expectedPrefix;
+  const bool hasValidSuffix = name.get(-3) == Name::Component("MAPPING") &&
                               name.get(-4).isTimestamp() && name.get(-2).isSequenceNumber() &&
                               name.get(-1).isSequenceNumber();
   if (!hasValidPrefix || !hasValidSuffix) {

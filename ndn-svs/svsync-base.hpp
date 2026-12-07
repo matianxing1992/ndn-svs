@@ -216,7 +216,7 @@ private:
                  const DataValidatedCallback& onValidated,
                  const DataValidationErrorCallback& onValidationFailed,
                  const TimeoutCallback& onTimeout, int nRetries,
-                 const std::shared_ptr<const void>& ticket);
+                 const std::shared_ptr<const void>& ticket, Fetcher::Scope scope = 0);
 
   void onDataValidated(const Data& data, const DataValidatedCallback& dataCallback,
                        const std::shared_ptr<const void>& ticket);

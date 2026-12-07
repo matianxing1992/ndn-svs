@@ -77,24 +77,22 @@ public:
 };
 
 /**
- * A signer using an ndn-cxx keychain instance
+ * A signer using an ndn-cxx KeyChain. Signers using the same KeyChain serialize
+ * their calls to it. Applications must provide their own synchronization for
+ * direct access to a KeyChain while an SVS instance may be signing.
  */
 class KeyChainSigner : public BaseSigner
 {
 public:
-  explicit KeyChainSigner(KeyChain& keyChain)
-    : m_keyChain(keyChain)
-  {
-  }
+  explicit KeyChainSigner(KeyChain& keyChain);
 
   void sign(Interest& interest) const override;
 
   void sign(Data& data) const override;
 
 private:
-  friend class SecurityOptions;
   KeyChain& m_keyChain;
-  std::shared_ptr<std::mutex> m_mutex = std::make_shared<std::mutex>();
+  const std::shared_ptr<std::mutex> m_mutex;
 };
 
 /**

@@ -245,7 +245,7 @@ SVSyncBase::fetchData(const NodeID& nid, BootstrapTime bootstrapTime, SeqNo seqN
                      const DataValidatedCallback& onValidated,
                      const DataValidationErrorCallback& onValidationFailed,
                      const TimeoutCallback& onTimeout, int nRetries,
-                     const std::shared_ptr<const void>& ticket)
+                     const std::shared_ptr<const void>& ticket, Fetcher::Scope scope)
 {
   Name interestName = getDataName(nid, bootstrapTime, seqNo);
   Interest interest(interestName);
@@ -258,7 +258,7 @@ SVSyncBase::fetchData(const NodeID& nid, BootstrapTime bootstrapTime, SeqNo seqN
                    },
                    std::bind(onTimeout, _1), // Nack
                    onTimeout, nRetries, onValidationFailed,
-                   m_worker->isCurrent() && !m_ownsWorker, ticket);
+                   m_worker->isCurrent() && !m_ownsWorker, ticket, scope);
 }
 
 void

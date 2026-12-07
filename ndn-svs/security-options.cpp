@@ -16,7 +16,39 @@
 
 #include "security-options.hpp"
 
+#include <map>
+
 namespace ndn::svs {
+
+namespace {
+
+std::shared_ptr<std::mutex>
+getSigningMutex(KeyChain& keyChain)
+{
+  static std::mutex registryMutex;
+  static std::map<KeyChain*, std::weak_ptr<std::mutex>> mutexes;
+  std::lock_guard lock(registryMutex);
+  for (auto it = mutexes.begin(); it != mutexes.end();) {
+    if (it->second.expired())
+      it = mutexes.erase(it);
+    else
+      ++it;
+  }
+  auto& entry = mutexes[&keyChain];
+  if (auto mutex = entry.lock())
+    return mutex;
+  auto mutex = std::make_shared<std::mutex>();
+  entry = mutex;
+  return mutex;
+}
+
+} // namespace
+
+KeyChainSigner::KeyChainSigner(KeyChain& keyChain)
+  : m_keyChain(keyChain)
+  , m_mutex(getSigningMutex(keyChain))
+{
+}
 
 const SecurityOptions SecurityOptions::DEFAULT{ SecurityOptions::DEFAULT_KEYCHAIN };
 
@@ -38,14 +70,9 @@ KeyChainSigner::sign(Data& data) const
 
 SecurityOptions::SecurityOptions(KeyChain& keyChain)
 {
-  auto interest = std::make_shared<KeyChainSigner>(keyChain);
-  auto data = std::make_shared<KeyChainSigner>(keyChain);
-  auto publication = std::make_shared<KeyChainSigner>(keyChain);
-  data->m_mutex = interest->m_mutex;
-  publication->m_mutex = interest->m_mutex;
-  interestSigner = std::move(interest);
-  dataSigner = std::move(data);
-  pubSigner = std::move(publication);
+  interestSigner = std::make_shared<KeyChainSigner>(keyChain);
+  dataSigner = std::make_shared<KeyChainSigner>(keyChain);
+  pubSigner = std::make_shared<KeyChainSigner>(keyChain);
   interestSigner->signingInfo.setSignedInterestFormat(security::SignedInterestFormat::V03);
 }
 

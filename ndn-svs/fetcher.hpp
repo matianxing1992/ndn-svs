@@ -22,8 +22,7 @@
 
 #include <ndn-cxx/util/scheduler.hpp>
 
-#include <queue>
-#include <set>
+#include <deque>
 
 namespace ndn::svs {
 
@@ -53,13 +52,15 @@ private:
           const std::shared_ptr<detail::Worker>& worker);
 
   using Ticket = std::shared_ptr<const void>;
+  using Scope = uint64_t;
   struct QueuedInterest;
   using Attempt = std::shared_ptr<const QueuedInterest>;
 
   void submit(const Interest& interest, const DataCallback& afterSatisfied,
               const NackCallback& afterNacked, const TimeoutCallback& afterTimeout,
               int nRetries, const ndn::security::DataValidationFailureCallback& afterValidationFailed,
-              bool onWorker, Ticket ticket = {});
+              bool onWorker, Ticket ticket = {}, Scope scope = 0);
+  void cancel(Scope scope);
   void push(QueuedInterest request);
   void processQueue();
   void expressOnFace(const Attempt& attempt);
@@ -90,12 +91,13 @@ private:
     ndn::security::DataValidationFailureCallback afterValidationFailed;
     bool onWorker;
     Ticket ticket;
+    Scope scope;
   };
 
   // Worker-owned attempts and window accounting.
-  std::queue<Attempt> m_interestQueue;
-  std::set<uint64_t> m_pendingAttempts;
-  std::set<uint64_t> m_validatingAttempts;
+  std::deque<Attempt> m_interestQueue;
+  std::map<uint64_t, Attempt> m_pendingAttempts;
+  std::map<uint64_t, Attempt> m_validatingAttempts;
 
   // Face owns transport handles and retry timers.
   std::map<uint64_t, ScopedPendingInterestHandle> m_pendingInterests;

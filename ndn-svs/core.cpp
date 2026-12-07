@@ -371,7 +371,7 @@ SVSyncCore::sendSyncInterest()
     return;
   }
   if (m_getExtraOnWorker) {
-    auto extra = m_getExtraBlock(snapshot);
+    auto extra = (*m_getExtraBlock)(snapshot);
     encodeSyncInterest(std::move(snapshot), extra);
     return;
   }
@@ -382,7 +382,7 @@ SVSyncCore::sendSyncInterest()
     Block extra;
     std::exception_ptr error;
     try {
-      extra = callback(snapshot);
+      extra = (*callback)(snapshot);
     }
     catch (...) {
       error = std::current_exception();
@@ -534,7 +534,7 @@ void
 SVSyncCore::setGetExtraBlockCallback(const GetExtraBlockCallback& callback)
 {
   m_worker->call([this, callback] {
-    m_getExtraBlock = callback;
+    m_getExtraBlock = callback ? std::make_shared<GetExtraBlockCallback>(callback) : nullptr;
     m_getExtraOnWorker = false;
   });
 }

@@ -41,6 +41,7 @@ public:
   using Ticket = std::shared_ptr<const void>;
 
   Ticket reserve(size_t bytes = 0);
+  Ticket reservePublication(size_t bytes);
   Ticket require(size_t bytes = 0);
   bool post(Task task, Ticket ticket);
   void onFace(Task task, Ticket ticket = {});
@@ -69,6 +70,7 @@ private:
   {
     std::atomic_bool closed{false};
     std::atomic_size_t outstanding{0};
+    std::atomic_size_t publications{0};
     std::atomic_size_t bytes{0};
   };
 
@@ -79,6 +81,7 @@ private:
     bool isControl;
   };
 
+  Ticket reserve(size_t bytes, bool isPublication);
   bool enqueue(Task task, Ticket ticket, bool control);
   void run();
 

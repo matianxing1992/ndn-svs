@@ -19,8 +19,10 @@
 #include "svspubsub.hpp"
 #include "svsync.hpp"
 #include "tlv.hpp"
+#include "worker.hpp"
 
 #include "tests/boost-test.hpp"
+#include <ndn-cxx/lp/nack.hpp>
 
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
@@ -75,6 +77,7 @@ public:
   bool rejectLast = false;
   bool rejectLastOnce = false;
   bool defer = false;
+  Name rejectName;
   size_t validated = 0;
   std::vector<std::function<void()>> pending;
 
@@ -84,7 +87,10 @@ public:
            const security::DataValidationFailureCallback& failure) override
   {
     ++validated;
-    if ((rejectLast || rejectLastOnce) && data.getName()[-1].isSegment() &&
+    if (!rejectName.empty() && data.getName() == rejectName) {
+      failure(data, security::ValidationError::INVALID_SIGNATURE);
+    }
+    else if ((rejectLast || rejectLastOnce) && data.getName()[-1].isSegment() &&
         data.getName()[-1].toSegment() == 1) {
       rejectLastOnce = false;
       failure(data, security::ValidationError::INVALID_SIGNATURE);
@@ -117,8 +123,9 @@ private:
   const std::function<void(const Data&)> m_onSign;
 };
 
-static void
-checkRangeContinuation()
+BOOST_AUTO_TEST_SUITE(TestCore)
+
+BOOST_AUTO_TEST_CASE(RangeContinuationAndShutdown)
 {
   constexpr SeqNo COUNT = 27;
   boost::asio::io_context io;
@@ -208,13 +215,12 @@ checkRangeContinuation()
   BOOST_CHECK_EQUAL(failures, 0);
 }
 
-BOOST_AUTO_TEST_SUITE(TestCore)
 
 BOOST_FIXTURE_TEST_CASE(MergeStateVector, CoreFixture)
 {
   std::vector<MissingDataInfo> missingInfo;
 
-  VersionVector v = m_core.getState();
+  VersionVector v = m_core.getStateSnapshot();
   BOOST_CHECK_EQUAL(v.get("one"), 0);
   BOOST_CHECK_EQUAL(v.get("two"), 0);
   BOOST_CHECK_EQUAL(v.get("three"), 0);
@@ -225,7 +231,7 @@ BOOST_FIXTURE_TEST_CASE(MergeStateVector, CoreFixture)
   v1.set("two", 200, 2);
   missingInfo = m_core.mergeStateVector(v1).missingInfo;
 
-  v = m_core.getState();
+  v = m_core.getStateSnapshot();
   BOOST_CHECK_EQUAL(v.get("one"), 1);
   BOOST_CHECK_EQUAL(v.get("two"), 2);
   BOOST_CHECK_EQUAL(v.get("three"), 0);
@@ -237,7 +243,7 @@ BOOST_FIXTURE_TEST_CASE(MergeStateVector, CoreFixture)
   v2.set("three", 300, 3);
   missingInfo = m_core.mergeStateVector(v2).missingInfo;
 
-  v = m_core.getState();
+  v = m_core.getStateSnapshot();
   BOOST_CHECK_EQUAL(v.get("one"), 1);
   BOOST_CHECK_EQUAL(v.get("two"), 2);
   BOOST_CHECK_EQUAL(v.get("three"), 3);
@@ -262,9 +268,10 @@ BOOST_FIXTURE_TEST_CASE(MergeStateVector, CoreFixture)
 
     BOOST_CHECK(result.myVectorNew);
     BOOST_CHECK(result.otherVectorNew);
-    BOOST_CHECK_EQUAL(m_core.getState().get("one"), 5);
-    BOOST_CHECK_EQUAL(m_core.getState().get("two"), 1);
-    BOOST_CHECK_EQUAL(m_core.getState().get("local-only"), 7);
+    auto current = m_core.getStateSnapshot();
+    BOOST_CHECK_EQUAL(current.get("one"), 5);
+    BOOST_CHECK_EQUAL(current.get("two"), 1);
+    BOOST_CHECK_EQUAL(current.get("local-only"), 7);
 
     BOOST_REQUIRE_EQUAL(result.missingInfo.size(), 2);
     BOOST_CHECK_EQUAL(result.missingInfo[0].nodeId, "one");
@@ -395,7 +402,34 @@ BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
   BOOST_CHECK(idA != idB);
   BOOST_CHECK(idA != std::this_thread::get_id());
   BOOST_CHECK(idB != std::this_thread::get_id());
-  checkRangeContinuation();
+}
+
+BOOST_AUTO_TEST_CASE(AsyncPublicationBacklogLeavesReceiveCapacity)
+{
+  boost::asio::io_context io;
+  ndn::svs::detail::Worker worker(io);
+  std::vector<ndn::svs::detail::Worker::Ticket> publications;
+  for (size_t i = 0; i < 32; ++i) {
+    auto ticket = worker.reservePublication(256);
+    BOOST_REQUIRE(ticket);
+    publications.push_back(std::move(ticket));
+  }
+  BOOST_CHECK(!worker.reservePublication(256));
+
+  auto sync = worker.reserve();
+  auto fetch = worker.reserve();
+  BOOST_CHECK(sync);
+  BOOST_CHECK(fetch);
+
+  publications.pop_back();
+  BOOST_CHECK(worker.reservePublication(256));
+
+  DummyClientFace face(io);
+  SVSPubSub publisher("/capacity", "/node", face, [] (const auto&) {});
+  auto metadata = makeBinaryBlock(ndn::tlv::Content, Buffer(8 * 1024 * 1024, 0));
+  BOOST_CHECK_THROW(publisher.publishAsync("/item", Buffer{1}, [] (auto, auto) {},
+                                           SVSPubSub::EMPTY_NAME, SVSPubSub::FRESH_FOREVER,
+                                           {std::move(metadata)}), std::runtime_error);
 }
 
 BOOST_AUTO_TEST_CASE(PublicationNameIncludesSessionAndTypedSequence)
@@ -441,6 +475,91 @@ BOOST_AUTO_TEST_CASE(MappingDataUsesV3WireFormat)
   BOOST_REQUIRE_EQUAL(decoded.pairs.size(), 1);
   BOOST_CHECK_EQUAL(decoded.pairs.front().first, 7);
   BOOST_CHECK_EQUAL(decoded.pairs.front().second.first, "/app/data");
+}
+
+BOOST_AUTO_TEST_CASE(RemoteMappingFailureAndCancellation)
+{
+  boost::asio::io_context io;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  DummyClientFace producer(io, faceOptions), consumer(io, faceOptions);
+  const Name group("/mapping-test");
+  const Name producerId("/producer");
+  const Name failedQuery = Name(producerId).append(group)
+    .append(name::Component::fromNumber(100, ndn::tlv::TimestampNameComponent))
+    .append("MAPPING").appendSequenceNumber(1).appendSequenceNumber(1);
+  const Name silentQuery = failedQuery.getPrefix(-2).appendSequenceNumber(2).appendSequenceNumber(2);
+  const Name rejectedQuery = failedQuery.getPrefix(-2).appendSequenceNumber(5).appendSequenceNumber(5);
+  size_t silentQueries = 0;
+  producer.onSendInterest.connect([&] (const Interest& interest) {
+    if (group.isPrefixOf(interest.getName())) {
+      consumer.receive(interest);
+    }
+  });
+  consumer.onSendInterest.connect([&] (const Interest& interest) {
+    if (interest.getName() == failedQuery) {
+      lp::Nack nack(interest);
+      nack.setReason(lp::NackReason::NO_ROUTE);
+      boost::asio::post(io, [&, nack] { consumer.receive(nack); });
+    }
+    else if (interest.getName() == silentQuery) {
+      ++silentQueries;
+    }
+    else if (group.isPrefixOf(interest.getName()) ||
+             producerId.isPrefixOf(interest.getName())) {
+      producer.receive(interest);
+    }
+  });
+  producer.onSendData.connect([&] (const Data& data) { consumer.receive(data); });
+
+  SVSPubSubOptions options;
+  options.bootstrapTime = 100;
+  SVSPubSub source(group, producerId, producer, [] (const auto&) {}, options);
+  std::vector<Name> failures;
+  std::vector<SeqNo> delivered;
+  options.bootstrapTime = 200;
+  options.onFetchError = [&] (const Name& name) { failures.push_back(name); };
+  auto validator = std::make_shared<PublicationValidator>();
+  validator->rejectName = rejectedQuery;
+  auto security = SecurityOptions::DEFAULT;
+  security.mappingValidator = validator;
+  security.nRetriesOnValidationFail = -1;
+  SVSPubSub target(group, "/reader", consumer, [] (const auto&) {}, options, security);
+  auto onPublication = [&] (const auto& data) { delivered.push_back(data.seqNo); };
+  auto handle = target.subscribe("/app", onPublication);
+
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{1}), 1);
+  runIoUntil(consumer, [&] { return !failures.empty(); });
+  BOOST_REQUIRE_EQUAL(failures.size(), 1);
+  BOOST_CHECK_EQUAL(failures.front(), failedQuery);
+  BOOST_CHECK(delivered.empty());
+
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{2}), 2);
+  runIoUntil(consumer, [&] { return silentQueries != 0; });
+  BOOST_REQUIRE_EQUAL(silentQueries, 1);
+
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{3}), 3);
+  runIoUntil(consumer, [&] { return !delivered.empty(); });
+  BOOST_REQUIRE_EQUAL(delivered.size(), 1);
+  BOOST_CHECK_EQUAL(delivered.front(), 3);
+  BOOST_CHECK_EQUAL(failures.size(), 1);
+
+  target.unsubscribe(handle);
+
+  target.subscribe("/app", onPublication);
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{4}), 4);
+  runIoUntil(consumer, [&] { return delivered.size() == 2; });
+  BOOST_REQUIRE_EQUAL(delivered.size(), 2);
+  BOOST_CHECK_EQUAL(delivered.back(), 4);
+
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{5}), 5);
+  runIoUntil(consumer, [&] { return failures.size() == 2; });
+  BOOST_REQUIRE_EQUAL(failures.size(), 2);
+  BOOST_CHECK_EQUAL(failures.back(), rejectedQuery);
+  // Allow enough time for the retired query's original timeout and retry.
+  io.restart();
+  io.run_for(2100ms);
+  BOOST_CHECK_EQUAL(silentQueries, 1);
 }
 
 BOOST_AUTO_TEST_CASE(ThreeNodesRecoverLostSyncUpdateAndRebootstrap)

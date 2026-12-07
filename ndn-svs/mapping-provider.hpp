@@ -131,7 +131,7 @@ private:
   void replyToMappingQuery(const Interest& interest, const std::shared_ptr<const void>& ticket);
   void fetchMappings(const MissingDataInfo& info, const MappingListCallback& onValidated,
                      const TimeoutCallback& onTimeout, int nRetries, bool onWorker,
-                     const std::shared_ptr<const void>& ticket);
+                     const std::shared_ptr<const void>& ticket, Fetcher::Scope scope = 0);
 
   /** @brief Build and sign a one-entry mapping response, then check its encoded size. */
   void validateMappingSize(const NodeID& id,

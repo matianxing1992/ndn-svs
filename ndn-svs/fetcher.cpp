@@ -57,13 +57,13 @@ void
 Fetcher::submit(const Interest& interest, const DataCallback& afterSatisfied,
                 const NackCallback& afterNacked, const TimeoutCallback& afterTimeout, int nRetries,
                 const ndn::security::DataValidationFailureCallback& afterValidationFailed,
-                bool onWorker, Ticket ticket)
+                bool onWorker, Ticket ticket, Scope scope)
 {
   if (!ticket)
     ticket = m_worker->require();
   QueuedInterest request{0, interest, afterSatisfied, afterNacked, afterTimeout, nRetries,
                          m_securityOptions.nRetriesOnValidationFail, afterValidationFailed,
-                         onWorker, ticket};
+                         onWorker, ticket, scope};
   if (m_worker->isCurrent()) {
     push(std::move(request));
   }
@@ -78,7 +78,7 @@ void
 Fetcher::push(QueuedInterest request)
 {
   request.id = ++m_interestIdCounter;
-  m_interestQueue.push(std::make_shared<const QueuedInterest>(std::move(request)));
+  m_interestQueue.push_back(std::make_shared<const QueuedInterest>(std::move(request)));
   processQueue();
 }
 
@@ -94,10 +94,45 @@ Fetcher::processQueue()
 {
   while (!m_interestQueue.empty() && m_pendingAttempts.size() < WINDOW_SIZE) {
     auto attempt = std::move(m_interestQueue.front());
-    m_interestQueue.pop();
-    m_pendingAttempts.insert(attempt->id);
-    m_worker->onFace([this, attempt] { expressOnFace(attempt); }, attempt->ticket);
+    m_interestQueue.pop_front();
+    m_pendingAttempts.emplace(attempt->id, attempt);
+    m_worker->onFace([this, pending = std::weak_ptr(attempt)] {
+      if (auto attempt = pending.lock())
+        expressOnFace(attempt);
+    }, attempt->ticket);
   }
+}
+
+void
+Fetcher::cancel(Scope scope)
+{
+  m_interestQueue.erase(std::remove_if(m_interestQueue.begin(), m_interestQueue.end(),
+    [&] (const auto& attempt) { return attempt->scope == scope; }), m_interestQueue.end());
+  std::vector<uint64_t> canceled;
+  Ticket ticket;
+  auto remove = [&] (auto& attempts) {
+    for (auto it = attempts.begin(); it != attempts.end();) {
+      if (it->second->scope == scope) {
+        ticket = it->second->ticket;
+        canceled.push_back(it->first);
+        it = attempts.erase(it);
+      }
+      else {
+        ++it;
+      }
+    }
+  };
+  remove(m_pendingAttempts);
+  remove(m_validatingAttempts);
+  if (!canceled.empty()) {
+    m_worker->onFace([this, canceled = std::move(canceled)] {
+      for (auto id : canceled) {
+        m_pendingInterests.erase(id);
+        m_retryEvents.erase(id);
+      }
+    }, std::move(ticket));
+  }
+  processQueue();
 }
 
 bool
@@ -123,22 +158,26 @@ Fetcher::expressOnFace(const Attempt& attempt)
 try
 {
   const std::weak_ptr<int> lifetime = m_lifetime;
+  const std::weak_ptr pendingAttempt = attempt;
   auto pending = m_face.expressInterest(
     attempt->interest,
-    [this, lifetime, attempt] (const Interest& interest, const Data& data) {
-      if (!lifetime.expired() && m_pendingInterests.erase(attempt->id) != 0)
+    [this, lifetime, pendingAttempt] (const Interest& interest, const Data& data) {
+      auto attempt = pendingAttempt.lock();
+      if (attempt && !lifetime.expired() && m_pendingInterests.erase(attempt->id) != 0)
         validateOnFace(attempt, interest, data);
     },
-    [this, lifetime, attempt] (const Interest& interest, const lp::Nack& nack) {
-      if (lifetime.expired() || m_pendingInterests.erase(attempt->id) == 0)
+    [this, lifetime, pendingAttempt] (const Interest& interest, const lp::Nack& nack) {
+      auto attempt = pendingAttempt.lock();
+      if (!attempt || lifetime.expired() || m_pendingInterests.erase(attempt->id) == 0)
         return;
       m_worker->post([this, attempt, interest, nack] {
         if (retirePending(attempt->id))
           dispatch(attempt, [attempt, interest, nack] { attempt->afterNacked(interest, nack); });
       }, attempt->ticket);
     },
-    [this, lifetime, attempt] (const Interest& interest) {
-      if (lifetime.expired() || m_pendingInterests.erase(attempt->id) == 0)
+    [this, lifetime, pendingAttempt] (const Interest& interest) {
+      auto attempt = pendingAttempt.lock();
+      if (!attempt || lifetime.expired() || m_pendingInterests.erase(attempt->id) == 0)
         return;
       m_worker->post([this, attempt, interest] {
         if (!retirePending(attempt->id))
@@ -181,15 +220,18 @@ try
 
   m_worker->post([this, attempt] {
     if (retirePending(attempt->id))
-      m_validatingAttempts.insert(attempt->id);
+      m_validatingAttempts.emplace(attempt->id, attempt);
   }, attempt->ticket);
 
   const std::weak_ptr worker = m_worker;
+  const std::weak_ptr validatingAttempt = attempt;
   auto validator = m_securityOptions.validator;
   validator->validate(
     data,
-    [this, worker, attempt] (const Data& validated) {
-      if (auto owner = worker.lock()) {
+    [this, worker, validatingAttempt] (const Data& validated) {
+      auto owner = worker.lock();
+      auto attempt = validatingAttempt.lock();
+      if (owner && attempt) {
         owner->post([this, attempt, validated] {
           if (m_validatingAttempts.erase(attempt->id) != 0) {
             dispatch(attempt, [attempt, validated] {
@@ -199,12 +241,15 @@ try
         }, attempt->ticket);
       }
     },
-    [this, worker, attempt] (const Data& rejected, const ValidationError& error) {
-      if (auto owner = worker.lock()) {
+    [this, worker, validatingAttempt] (const Data& rejected, const ValidationError& error) {
+      auto owner = worker.lock();
+      auto attempt = validatingAttempt.lock();
+      if (owner && attempt) {
         owner->post([this, attempt, rejected, error] {
-          if (m_validatingAttempts.erase(attempt->id) == 0)
+          if (m_validatingAttempts.count(attempt->id) == 0)
             return;
-          if (attempt->nRetriesOnValidationFail == 0) {
+          if (attempt->nRetriesOnValidationFail <= 0) {
+            m_validatingAttempts.erase(attempt->id);
             if (attempt->afterValidationFailed) {
               dispatch(attempt, [attempt, rejected, error] {
                 attempt->afterValidationFailed(rejected, error);
@@ -213,16 +258,23 @@ try
             return;
           }
           auto delay = time::milliseconds(m_securityOptions.millisBeforeRetryOnValidationFail);
-          m_worker->onFace([this, attempt, delay] {
-            auto event = m_scheduler.schedule(delay, [this, attempt] {
-              m_retryEvents.erase(attempt->id);
-              m_worker->post([this, attempt] {
-                QueuedInterest next = *attempt;
-                --next.nRetriesOnValidationFail;
-                retry(std::move(next));
-              }, attempt->ticket);
+          m_worker->onFace([this, delay, id = attempt->id,
+                            validatingAttempt = std::weak_ptr(attempt)] {
+            if (validatingAttempt.expired())
+              return;
+            auto event = m_scheduler.schedule(delay, [this, id, validatingAttempt] {
+              m_retryEvents.erase(id);
+              if (auto attempt = validatingAttempt.lock()) {
+                m_worker->post([this, attempt] {
+                  if (m_validatingAttempts.erase(attempt->id) != 0) {
+                    QueuedInterest next = *attempt;
+                    --next.nRetriesOnValidationFail;
+                    retry(std::move(next));
+                  }
+                }, attempt->ticket);
+              }
             });
-            m_retryEvents.emplace(attempt->id, std::move(event));
+            m_retryEvents.insert_or_assign(id, std::move(event));
           }, attempt->ticket);
         }, attempt->ticket);
       }

@@ -14,9 +14,22 @@ namespace ndn::svs::detail {
 namespace {
 
 constexpr size_t MAX_OPERATIONS = 64;
+// Keep capacity for incoming Sync and fetch work even if a caller keeps publishing.
+constexpr size_t MAX_PUBLICATIONS = MAX_OPERATIONS / 2;
 constexpr size_t MAX_CONTROL_COMMANDS = 16;
 constexpr size_t MAX_PENDING_BYTES = 8 * 1024 * 1024;
 thread_local const Worker* currentWorker = nullptr;
+
+bool
+reserveSlot(std::atomic_size_t& count, size_t limit)
+{
+  auto value = count.load();
+  while (value < limit) {
+    if (count.compare_exchange_weak(value, value + 1))
+      return true;
+  }
+  return false;
+}
 
 } // namespace
 
@@ -34,26 +47,44 @@ Worker::~Worker()
 Worker::Ticket
 Worker::reserve(size_t bytes)
 {
+  return reserve(bytes, false);
+}
+
+Worker::Ticket
+Worker::reservePublication(size_t bytes)
+{
+  return reserve(bytes, true);
+}
+
+Worker::Ticket
+Worker::reserve(size_t bytes, bool isPublication)
+{
   auto admission = m_admission;
   if (admission->closed || bytes > MAX_PENDING_BYTES)
     return {};
-  auto outstanding = admission->outstanding.load();
-  do {
-    if (outstanding >= MAX_OPERATIONS)
-      return {};
-  } while (!admission->outstanding.compare_exchange_weak(outstanding, outstanding + 1));
+  if (isPublication && !reserveSlot(admission->publications, MAX_PUBLICATIONS))
+    return {};
+  if (!reserveSlot(admission->outstanding, MAX_OPERATIONS)) {
+    if (isPublication)
+      --admission->publications;
+    return {};
+  }
 
   auto retained = admission->bytes.load();
   do {
     if (retained > MAX_PENDING_BYTES - bytes) {
       --admission->outstanding;
+      if (isPublication)
+        --admission->publications;
       return {};
     }
   } while (!admission->bytes.compare_exchange_weak(retained, retained + bytes));
 
-  return Ticket(admission.get(), [admission, bytes] (const void*) {
+  return Ticket(admission.get(), [admission, bytes, isPublication] (const void*) {
     admission->bytes -= bytes;
     --admission->outstanding;
+    if (isPublication)
+      --admission->publications;
   });
 }
 

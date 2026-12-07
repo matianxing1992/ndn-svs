@@ -62,7 +62,7 @@ using UpdateCallback = std::function<void(const std::vector<MissingDataInfo>&)>;
  * @brief Pure SVS
  *
  * getSeqNo() and updateSeqNo() may be called from another thread.
- * Do not access getState() while another thread is using the core.
+ * Use getStateSnapshot() to read the state while the core is running.
  * Update callbacks run on the Face thread and may destroy the core.
  */
 class SVSyncCore : noncopyable
@@ -116,7 +116,7 @@ public:
    * @brief Get the sequence number for @p nid at this core's bootstrap time.
    *
    * An omitted node ID selects the local node. To read a remote session, use
-   * getState().get(nid, bootstrapTime) with that session's bootstrap time.
+   * getStateSnapshot().get(nid, bootstrapTime) with that session's bootstrap time.
    *
    * @param nid node ID; defaults to the local node
    */
@@ -161,11 +161,16 @@ public:
    */
   void setRecvExtraBlockCallback(const RecvExtraBlockCallback& callback);
 
-  /// @brief Get current version vector
+  /** @brief Access the version vector for initialization before processing starts.
+   *  While the core is running, use getStateSnapshot() for reads.
+   */
   VersionVector& getState()
   {
     return m_vv;
   }
+
+  /// @brief Copy the current version vector under its lock.
+  VersionVector getStateSnapshot() const;
 
   /// @brief Get human-readable representation of version vector
   std::string getStateStr() const
@@ -175,7 +180,6 @@ public:
   }
 
   NDN_SVS_PUBLIC_WITH_TESTS_ELSE_PRIVATE : void onSyncInterest(const Interest& interest);
-  VersionVector getStateSnapshot() const;
 
 
   /**
@@ -293,7 +297,7 @@ private:
   std::unique_ptr<VersionVector> m_recordedVv = nullptr;
 
   // Extra block
-  GetExtraBlockCallback m_getExtraBlock;
+  std::shared_ptr<GetExtraBlockCallback> m_getExtraBlock;
   RecvExtraBlockCallback m_recvExtraBlock;
   bool m_waitingForRecvExtra = false;
   bool m_waitingForGetExtra = false;
