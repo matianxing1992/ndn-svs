@@ -22,6 +22,7 @@
 #include <ndn-cxx/lp/tags.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
+#include <ndn-cxx/tag.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -33,6 +34,13 @@
 #include <boost/asio/post.hpp>
 
 namespace ndn::svs {
+
+namespace {
+
+// This process-local marker identifies only the originating core, without owning it.
+using SyncOriginTag = ndn::SimpleTag<std::weak_ptr<int>, 0x535653>;
+
+} // namespace
 
 static inline BootstrapTime
 getCurrentBootstrapTime()
@@ -178,7 +186,10 @@ SVSyncCore::sendInitialInterest()
 void
 SVSyncCore::onSyncInterest(const Interest& interest)
 {
-  auto ticket = m_worker->reserve();
+  if (const auto origin = interest.getTag<SyncOriginTag>();
+      origin && origin->get().lock() == m_lifetime)
+    return;
+  auto ticket = m_worker->reserveIncoming();
   if (ticket) {
     m_worker->post([this, interest, ticket] { decodeSyncInterest(interest, ticket); }, ticket);
   }
@@ -461,12 +472,28 @@ SVSyncCore::flushFace()
         }, m_timerTicket);
       });
     }
+    if (interest && m_getExtraOnWorker) {
+      // The deferred announcement can extract the next mapping snapshot only after
+      // the Face has accepted the pending Interest.
+      m_worker->post([this] {
+        if (std::exchange(m_sendAfterFlush, false))
+          sendSyncInterest();
+      }, m_timerTicket);
+    }
   });
 }
 
 void
 SVSyncCore::sendSyncInterest()
 {
+  if (m_getExtraOnWorker) {
+    std::lock_guard lock(m_facePlanMutex);
+    if (m_nextInterest) {
+      m_sendAfterFlush = true;
+      return;
+    }
+  }
+
   const auto generation = ++m_sendGeneration;
   if (m_waitingForGetExtra)
     return;
@@ -533,9 +560,11 @@ SVSyncCore::encodeSyncInterest(VersionVector snapshot, const Block& extra)
   }
   if (interest.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
     NDN_THROW(std::length_error("state vector exceeds the packet size limit"));
+  interest.setTag(std::make_shared<SyncOriginTag>(m_lifetime));
 
   std::lock_guard lock(m_facePlanMutex);
   m_nextInterest = std::move(interest);
+  m_sendAfterFlush = false;
   flushFace();
 }
 

@@ -30,6 +30,7 @@ class Worker
 {
 public:
   explicit Worker(boost::asio::io_context& face);
+  Worker(boost::asio::io_context& face, boost::asio::io_context& application);
   ~Worker();
 
   Worker(const Worker&) = delete;
@@ -40,11 +41,26 @@ public:
   /** Own the capacity for an asynchronous operation until its last continuation retires. */
   using Ticket = std::shared_ptr<const void>;
 
+  /** Reason a reservation was rejected; limit reasons are temporary. */
+  enum class ReservationStatus
+  {
+    SUCCESS,
+    CLOSED,
+    PUBLICATION_LIMIT,
+    OPERATION_LIMIT,
+    BYTE_LIMIT,
+    OVERSIZED,
+  };
+
   Ticket reserve(size_t bytes = 0);
-  Ticket reservePublication(size_t bytes);
+  Ticket reserveIncoming();
+  Ticket reservePublication(size_t bytes, ReservationStatus* status = nullptr);
   Ticket require(size_t bytes = 0);
+  /** Release publication credit on this Worker, keeping operation and byte credits. */
+  void releasePublication(const Ticket& ticket) noexcept;
   bool post(Task task, Ticket ticket);
   void onFace(Task task, Ticket ticket = {});
+  void onApplication(Task task, Ticket ticket = {});
 
   bool isCurrent() const;
   void close();
@@ -74,6 +90,16 @@ private:
     std::atomic_size_t bytes{0};
   };
 
+  struct TicketDeleter
+  {
+    std::shared_ptr<Admission> admission;
+    size_t bytes;
+    bool ownsPublication;
+
+    void operator()(const void*) const noexcept;
+    void releasePublication() noexcept;
+  };
+
   struct Command
   {
     Task task;
@@ -81,11 +107,14 @@ private:
     bool isControl;
   };
 
-  Ticket reserve(size_t bytes, bool isPublication);
+  Ticket reserve(size_t bytes, bool isPublication, size_t operationLimit,
+                 ReservationStatus* status = nullptr);
   bool enqueue(Task task, Ticket ticket, bool control);
+  void postOn(boost::asio::io_context& io, Task task, Ticket ticket);
   void run();
 
   boost::asio::io_context& m_face;
+  boost::asio::io_context& m_application;
   const std::shared_ptr<Admission> m_admission = std::make_shared<Admission>();
   std::mutex m_mutex;
   std::condition_variable m_ready;

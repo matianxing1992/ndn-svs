@@ -207,7 +207,7 @@ SVSyncBase::registerDataPrefix(const NodeID& nid, const Name& firstDataName,
 void
 SVSyncBase::onDataInterest(const Interest& interest)
 {
-  auto ticket = m_worker->reserve();
+  auto ticket = m_worker->reserveIncoming();
   if (ticket) {
     m_worker->post([this, interest, ticket] {
       if (auto data = m_dataStore->find(interest))

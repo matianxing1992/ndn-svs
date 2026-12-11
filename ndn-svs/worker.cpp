@@ -16,6 +16,8 @@ namespace {
 constexpr size_t MAX_OPERATIONS = 64;
 // Keep capacity for incoming Sync and fetch work even if a caller keeps publishing.
 constexpr size_t MAX_PUBLICATIONS = MAX_OPERATIONS / 2;
+// Incoming traffic must leave room for the local publications it can trigger.
+constexpr size_t MAX_OPERATIONS_FOR_INGRESS = MAX_OPERATIONS - 8;
 constexpr size_t MAX_CONTROL_COMMANDS = 16;
 constexpr size_t MAX_PENDING_BYTES = 8 * 1024 * 1024;
 thread_local const Worker* currentWorker = nullptr;
@@ -34,7 +36,13 @@ reserveSlot(std::atomic_size_t& count, size_t limit)
 } // namespace
 
 Worker::Worker(boost::asio::io_context& face)
+  : Worker(face, face)
+{
+}
+
+Worker::Worker(boost::asio::io_context& face, boost::asio::io_context& application)
   : m_face(face)
+  , m_application(application)
   , m_thread([this] { run(); })
 {
 }
@@ -47,27 +55,42 @@ Worker::~Worker()
 Worker::Ticket
 Worker::reserve(size_t bytes)
 {
-  return reserve(bytes, false);
+  return reserve(bytes, false, MAX_OPERATIONS);
 }
 
 Worker::Ticket
-Worker::reservePublication(size_t bytes)
+Worker::reserveIncoming()
 {
-  return reserve(bytes, true);
+  return reserve(0, false, MAX_OPERATIONS_FOR_INGRESS);
 }
 
 Worker::Ticket
-Worker::reserve(size_t bytes, bool isPublication)
+Worker::reservePublication(size_t bytes, ReservationStatus* status)
 {
+  return reserve(bytes, true, MAX_OPERATIONS, status);
+}
+
+Worker::Ticket
+Worker::reserve(size_t bytes, bool isPublication, size_t operationLimit,
+                ReservationStatus* status)
+{
+  auto reject = [status](ReservationStatus reason) {
+    if (status)
+      *status = reason;
+    return Ticket{};
+  };
+
   auto admission = m_admission;
-  if (admission->closed || bytes > MAX_PENDING_BYTES)
-    return {};
+  if (admission->closed)
+    return reject(ReservationStatus::CLOSED);
+  if (bytes > MAX_PENDING_BYTES)
+    return reject(ReservationStatus::OVERSIZED);
   if (isPublication && !reserveSlot(admission->publications, MAX_PUBLICATIONS))
-    return {};
-  if (!reserveSlot(admission->outstanding, MAX_OPERATIONS)) {
+    return reject(ReservationStatus::PUBLICATION_LIMIT);
+  if (!reserveSlot(admission->outstanding, operationLimit)) {
     if (isPublication)
       --admission->publications;
-    return {};
+    return reject(ReservationStatus::OPERATION_LIMIT);
   }
 
   auto retained = admission->bytes.load();
@@ -76,16 +99,38 @@ Worker::reserve(size_t bytes, bool isPublication)
       --admission->outstanding;
       if (isPublication)
         --admission->publications;
-      return {};
+      return reject(ReservationStatus::BYTE_LIMIT);
     }
   } while (!admission->bytes.compare_exchange_weak(retained, retained + bytes));
 
-  return Ticket(admission.get(), [admission, bytes, isPublication] (const void*) {
-    admission->bytes -= bytes;
-    --admission->outstanding;
-    if (isPublication)
-      --admission->publications;
-  });
+  if (status)
+    *status = ReservationStatus::SUCCESS;
+  return Ticket(admission.get(), TicketDeleter{admission, bytes, isPublication});
+}
+
+void
+Worker::TicketDeleter::releasePublication() noexcept
+{
+  if (!ownsPublication)
+    return;
+  ownsPublication = false;
+  --admission->publications;
+}
+
+void
+Worker::TicketDeleter::operator()(const void*) const noexcept
+{
+  admission->bytes -= bytes;
+  --admission->outstanding;
+  if (ownsPublication)
+    --admission->publications;
+}
+
+void
+Worker::releasePublication(const Ticket& ticket) noexcept
+{
+  if (auto* deleter = std::get_deleter<TicketDeleter>(ticket))
+    deleter->releasePublication();
 }
 
 Worker::Ticket
@@ -121,8 +166,20 @@ Worker::enqueue(Task task, Ticket ticket, bool control)
 void
 Worker::onFace(Task task, Ticket ticket)
 {
-  boost::asio::post(m_face, [admission = m_admission, task = std::move(task),
-                            ticket = std::move(ticket)] {
+  postOn(m_face, std::move(task), std::move(ticket));
+}
+
+void
+Worker::onApplication(Task task, Ticket ticket)
+{
+  postOn(m_application, std::move(task), std::move(ticket));
+}
+
+void
+Worker::postOn(boost::asio::io_context& io, Task task, Ticket ticket)
+{
+  boost::asio::post(io, [admission = m_admission, task = std::move(task),
+                          ticket = std::move(ticket)] {
     if (!admission->closed)
       task();
   });

@@ -45,7 +45,7 @@ public:
               const std::shared_ptr<security::ValidationState>& state,
               const ValidationContinuation& next) override
   {
-    auto ticket = m_worker->reserve();
+    auto ticket = m_worker->reserveIncoming();
     if (!ticket) {
       state->fail({security::ValidationError::POLICY_ERROR, "SVS worker capacity exhausted"});
       return;
@@ -130,7 +130,20 @@ private:
   std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
 };
 
+bool
+isTemporaryPublicationCapacity(detail::Worker::ReservationStatus status)
+{
+  using Status = detail::Worker::ReservationStatus;
+  return status == Status::PUBLICATION_LIMIT || status == Status::OPERATION_LIMIT ||
+         status == Status::BYTE_LIMIT;
+}
+
 } // namespace
+
+PublicationCapacityError::PublicationCapacityError()
+  : std::runtime_error("SVS worker is closed or its publication limit was reached")
+{
+}
 
 SVSPubSub::SVSPubSub(const Name& syncPrefix,
                      const Name& nodePrefix,
@@ -138,13 +151,25 @@ SVSPubSub::SVSPubSub(const Name& syncPrefix,
                      UpdateCallback updateCallback,
                      const SVSPubSubOptions& options,
                      const SecurityOptions& securityOptions)
+  : SVSPubSub(syncPrefix, nodePrefix, face, std::move(updateCallback), options,
+              securityOptions, face.getIoContext())
+{
+}
+
+SVSPubSub::SVSPubSub(const Name& syncPrefix,
+                     const Name& nodePrefix,
+                     ndn::Face& face,
+                     UpdateCallback updateCallback,
+                     const SVSPubSubOptions& options,
+                     const SecurityOptions& securityOptions,
+                     boost::asio::io_context& applicationIo)
   : m_face(face)
   , m_syncPrefix(syncPrefix)
   , m_dataPrefix(nodePrefix)
   , m_onUpdate(std::make_shared<UpdateCallback>(std::move(updateCallback)))
   , m_opts(options)
   , m_securityOptions(securityOptions)
-  , m_worker(std::make_shared<detail::Worker>(face.getIoContext()))
+  , m_worker(std::make_shared<detail::Worker>(face.getIoContext(), applicationIo))
   , m_svsync(syncPrefix,
              nodePrefix,
              face,
@@ -242,6 +267,20 @@ SVSPubSub::publishAsync(const Name& name, Buffer value, PublishCallback complete
                          std::move(mappingBlocks), PublicationMode::ASYNC_CALLBACK);
 }
 
+void
+SVSPubSub::publishAsync(const Name& name, Buffer value, PublishCallback complete,
+                        const Name& nodePrefix, time::milliseconds freshnessPeriod,
+                        std::vector<Block> mappingBlocks, std::function<bool()> canCommit)
+{
+  if (!complete)
+    NDN_THROW(std::invalid_argument("publishAsync requires a completion callback"));
+  if (!canCommit)
+    NDN_THROW(std::invalid_argument("publishAsync requires a commit predicate"));
+  submitOwnedPublication(name, std::move(value), std::move(complete), nodePrefix, freshnessPeriod,
+                         std::move(mappingBlocks), PublicationMode::ASYNC_CALLBACK,
+                         std::move(canCommit));
+}
+
 SeqNo
 SVSPubSub::publishAsync(const Name& name, span<const uint8_t> value,
                         const Name& nodePrefix, time::milliseconds freshnessPeriod,
@@ -255,7 +294,8 @@ SVSPubSub::publishAsync(const Name& name, span<const uint8_t> value,
 SeqNo
 SVSPubSub::submitOwnedPublication(const Name& name, Buffer value, PublishCallback complete,
                                   const Name& nodePrefix, time::milliseconds freshnessPeriod,
-                                  std::vector<Block> mappingBlocks, PublicationMode mode)
+                                  std::vector<Block> mappingBlocks, PublicationMode mode,
+                                  std::function<bool()> canCommit)
 {
   size_t bytes = value.capacity();
   auto countBytes = [&] (size_t size) {
@@ -278,15 +318,20 @@ SVSPubSub::submitOwnedPublication(const Name& name, Buffer value, PublishCallbac
   };
   for (const auto& block : mappingBlocks)
     countBlock(countBlock, block);
-  const auto ticket = m_worker->reservePublication(bytes);
-  if (!ticket)
+  detail::Worker::ReservationStatus status = detail::Worker::ReservationStatus::SUCCESS;
+  const auto ticket = m_worker->reservePublication(bytes, &status);
+  if (!ticket) {
+    if (isTemporaryPublicationCapacity(status))
+      NDN_THROW(PublicationCapacityError());
     NDN_THROW(std::runtime_error("SVS worker is closed or its publication limit was reached"));
+  }
   const auto& nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
   return submitPublication(nid,
     [this, name, value = std::move(value), nid, freshnessPeriod,
-     mappingBlocks = std::move(mappingBlocks)] (const Ticket& work) mutable {
+     mappingBlocks = std::move(mappingBlocks), canCommit = std::move(canCommit)]
+    (const Ticket& work) mutable {
       return prepareAndPublish(name, make_span(value.data(), value.size()), nid,
-                               freshnessPeriod, std::move(mappingBlocks), work);
+                               freshnessPeriod, std::move(mappingBlocks), work, canCommit);
     }, std::move(complete), ticket, mode);
 }
 
@@ -335,10 +380,12 @@ SVSPubSub::submitPublication(const NodeID& node, PreparePublication prepare,
       else if (error)
         ++m_publicationsFailed;
       --m_publicationsOutstanding;
+      // Retain operation and byte credits for queued completion and Face work.
+      m_worker->releasePublication(ticket);
     }
     if (mode == PublicationMode::ASYNC_CALLBACK) {
-      m_worker->onFace([complete = std::move(complete), seqNo, error] { complete(seqNo, error); },
-                       ticket);
+      m_worker->onApplication(
+        [complete = std::move(complete), seqNo, error] { complete(seqNo, error); }, ticket);
     }
     else if (mode == PublicationMode::SYNCHRONOUS) {
       complete(seqNo, error);
@@ -383,7 +430,8 @@ SVSPubSub::submitPublication(const NodeID& node, PreparePublication prepare,
 SeqNo
 SVSPubSub::prepareAndPublish(const Name& name, span<const uint8_t> value, const Name& nodePrefix,
                               time::milliseconds freshnessPeriod, std::vector<Block> mappingBlocks,
-                              const std::shared_ptr<const void>& ticket)
+                              const std::shared_ptr<const void>& ticket,
+                              const std::function<bool()>& canCommit)
 {
   const NodeID nid = nodePrefix == EMPTY_NAME ? m_dataPrefix : nodePrefix;
   const auto bootstrapTime = m_svsync.getCore().getBootstrapTime();
@@ -447,6 +495,8 @@ SVSPubSub::prepareAndPublish(const Name& name, span<const uint8_t> value, const 
     packets.push_back(outer);
   }
 
+  if (canCommit && !canCommit())
+    NDN_THROW(std::runtime_error("SVS publication rejected by its commit predicate"));
   commitPublication(nid, seqNo, name, std::move(mappingBlocks), packets, outer, ticket);
   return seqNo;
 }
@@ -679,7 +729,10 @@ SVSPubSub::updateCallbackInternal(std::vector<MissingDataInfo> info, Ticket tick
     m_updates.push_back(std::move(update));
     scheduleUpdates();
   }
-  m_worker->onFace([callback = m_onUpdate, info = std::move(info)] { (*callback)(info); }, ticket);
+  if (*m_onUpdate) {
+    m_worker->onApplication([callback = m_onUpdate, info = std::move(info)] { (*callback)(info); },
+                            ticket);
+  }
 }
 
 void
@@ -737,7 +790,7 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
       return !isCatchUp && sub.prefetch && matchesProducer(sub);
     });
     if (prefetch && range.high != std::numeric_limits<SeqNo>::max()) {
-      if (auto ticket = m_worker->reserve()) {
+      if (auto ticket = m_worker->reserveIncoming()) {
         m_svsync.fetchData(range.nodeId, range.bootstrapTime, range.high + 1,
                            [] (const Data&) {}, [] (auto&&...) {}, [] (auto&&...) {},
                            0, ticket, m_subscriptionScope);
@@ -892,25 +945,26 @@ SVSPubSub::filterMapping(PendingRange& range, const MappingEntryPair& mapping,
     return true;
 
   range.waitingForFilter = true;
-  m_worker->onFace([this, worker = m_worker, filter = m_opts.mappingFilter, mapping, ticket, index] {
-    bool accepted = false;
-    std::exception_ptr error;
-    try {
-      accepted = filter(mapping.first, mapping.second);
-    }
-    catch (...) {
-      error = std::current_exception();
-    }
-    worker->post([this, ticket, index, mapping, accepted] {
-      if (auto* range = findRange(ticket, index)) {
-        range->waitingForFilter = false;
-        range->filterResult.emplace(mapping, accepted);
-        scheduleUpdates();
+  m_worker->onApplication(
+    [this, worker = m_worker, filter = m_opts.mappingFilter, mapping, ticket, index] {
+      bool accepted = false;
+      std::exception_ptr error;
+      try {
+        accepted = filter(mapping.first, mapping.second);
       }
+      catch (...) {
+        error = std::current_exception();
+      }
+      worker->post([this, ticket, index, mapping, accepted] {
+        if (auto* range = findRange(ticket, index)) {
+          range->waitingForFilter = false;
+          range->filterResult.emplace(mapping, accepted);
+          scheduleUpdates();
+        }
+      }, ticket);
+      if (error)
+        std::rethrow_exception(error);
     }, ticket);
-    if (error)
-      std::rethrow_exception(error);
-  }, ticket);
   return false;
 }
 
@@ -967,9 +1021,9 @@ SVSPubSub::fetchPublication(const PublicationKey& publication, int retries, int 
   auto inlinePublication = m_inlinePublications.extract(publication);
   auto hint = allowInline && !inlinePublication.empty() ?
                 std::move(inlinePublication.mapped()) : nullptr;
+  const bool usedInline = hint != nullptr;
   m_svsync.fetchData(node, epoch, seq,
-    [this, publication, generation, retries, validationRetries,
-     usedInline = bool(hint)] (const Data& data) {
+    [this, publication, generation, retries, validationRetries, usedInline] (const Data& data) {
       onSyncData(data, publication, generation, retries, validationRetries, usedInline);
     }, onValidationFailure, onTimeout, retries, fetch.ticket, m_subscriptionScope,
     std::move(hint));
@@ -1114,7 +1168,7 @@ SVSPubSub::startSegments(const PublicationKey& publication, uint64_t generation,
     [this, publication, generation, ended, ticket] (const Data& outer) {
       if (*ended)
         return;
-      if (auto packetTicket = m_worker->reserve()) {
+      if (auto packetTicket = m_worker->reserveIncoming()) {
         m_worker->post([this, publication, generation, outer, packetTicket] {
           onSegment(publication, generation, outer, packetTicket);
         }, packetTicket);
@@ -1229,20 +1283,21 @@ SVSPubSub::deliver(const PublicationKey& publication, Name name, Buffer value,
 {
   if (subscriptions.empty())
     return;
-  m_worker->onFace([this, publication, name = std::move(name), value = std::move(value),
-                   packet = std::move(packet), subscriptions = std::move(subscriptions)] {
-    const std::weak_ptr<int> lifetime = m_lifetime;
-    const auto content = packet ? packet->getContent().value_bytes() : make_span(value.data(),
-                                                                                value.size());
-    const SubscriptionData result{name, content, std::get<0>(publication), std::get<2>(publication),
-                                  packet};
-    for (const auto& sub : subscriptions) {
-      if (*sub.active)
-        sub.callback(result);
-      if (lifetime.expired())
-        return;
-    }
-  }, ticket);
+  m_worker->onApplication(
+    [this, publication, name = std::move(name), value = std::move(value),
+     packet = std::move(packet), subscriptions = std::move(subscriptions)] {
+      const std::weak_ptr<int> lifetime = m_lifetime;
+      const auto content = packet ? packet->getContent().value_bytes() : make_span(value.data(),
+                                                                                  value.size());
+      const SubscriptionData result{name, content, std::get<0>(publication),
+                                    std::get<2>(publication), packet};
+      for (const auto& sub : subscriptions) {
+        if (*sub.active)
+          sub.callback(result);
+        if (lifetime.expired())
+          return;
+      }
+    }, ticket);
 }
 
 void
@@ -1276,7 +1331,7 @@ void
 SVSPubSub::reportFetchError(const Name& name, const Ticket& ticket)
 {
   if (m_opts.onFetchError) {
-    m_worker->onFace([callback = m_opts.onFetchError, name] { callback(name); }, ticket);
+    m_worker->onApplication([callback = m_opts.onFetchError, name] { callback(name); }, ticket);
   }
 }
 
@@ -1331,17 +1386,63 @@ SVSPubSub::onGetExtraData(const VersionVector& vv)
     return {};
   if (pending.empty())
     m_notificationMappingList.nodeId = EMPTY_NAME;
-  auto block = copy.encode();
-  if (block.size() <= m_opts.maxApplicationParametersSize)
+  const auto budget = m_opts.maxApplicationParametersSize;
+  if (auto block = copy.encode(); block.size() <= budget)
     return block;
+
+  std::vector<Block> inlinePackets;
+  inlinePackets.reserve(copy.pairs.size());
   for (auto& [seq, mapping] : copy.pairs) {
     auto& metadata = mapping.second;
-    metadata.erase(std::remove_if(metadata.begin(), metadata.end(), [](const Block& item) {
+    auto packet = std::find_if(metadata.begin(), metadata.end(), [](const Block& item) {
       return item.type() == tlv::InlinePublication;
-    }), metadata.end());
+    });
+    if (packet == metadata.end()) {
+      inlinePackets.emplace_back();
+    }
+    else {
+      inlinePackets.push_back(std::move(*packet));
+      metadata.erase(packet);
+    }
   }
-  block = copy.encode();
-  return block.size() <= m_opts.maxApplicationParametersSize ? std::move(block) : Block{};
+
+  auto mappings = copy.encode();
+  if (mappings.size() > budget)
+    return {};
+
+  mappings.parse();
+  size_t payloadSize = mappings.value_size();
+  bool includedInline = false;
+  auto tryInclude = [&] (size_t index) {
+    auto& packet = inlinePackets[index];
+    // MappingList prepends entries, so its wire order reverses the publication order.
+    const auto& wireEntry = *(mappings.elements().rbegin() + index);
+    const size_t entrySize = wireEntry.value_size();
+    const size_t extendedEntrySize = entrySize + packet.size();
+    const size_t extendedPayloadSize = payloadSize + packet.size() +
+      ndn::tlv::sizeOfVarNumber(extendedEntrySize) - ndn::tlv::sizeOfVarNumber(entrySize);
+    const size_t encodedSize = ndn::tlv::sizeOfVarNumber(tlv::MappingData) +
+      ndn::tlv::sizeOfVarNumber(extendedPayloadSize) + extendedPayloadSize;
+    if (encodedSize > budget)
+      return false;
+    copy.pairs[index].second.second.push_back(std::move(packet));
+    payloadSize = extendedPayloadSize;
+    return true;
+  };
+
+  // Offer the former small packets first, then larger eligible packets with only the
+  // remaining budget. Both passes preserve publication order.
+  for (bool large : {false, true}) {
+    for (size_t i = 0; i < inlinePackets.size(); ++i) {
+      const auto& packet = inlinePackets[i];
+      if (packet.isValid() && packet.value_size() <= MAX_INLINE_PUBLICATION_BYTES &&
+          (packet.value_size() > PREFERRED_INLINE_PUBLICATION_BYTES) == large &&
+          tryInclude(i)) {
+        includedInline = true;
+      }
+    }
+  }
+  return includedInline ? copy.encode() : mappings;
 }
 
 void
@@ -1356,6 +1457,11 @@ SVSPubSub::onRecvExtraData(const Block& block, const VersionVector& vv)
     if (node == vv.end() || node->second.size() != 1)
       return;
     const auto& [bootstrapTime, high] = *node->second.begin();
+    // Reflected local mappings are already available from the producer store.
+    if (bootstrapTime == m_svsync.getCore().getBootstrapTime() &&
+        m_mappingProvider.m_localNodes.count(list.nodeId) != 0)
+      return;
+
     for (auto& [seq, mapping] : list.pairs) {
       if (seq == 0 || seq > high)
         continue;
@@ -1372,10 +1478,11 @@ SVSPubSub::onRecvExtraData(const Block& block, const VersionVector& vv)
           const Data inner(outer->getContent().blockFromValue());
           if (inner.getName() != mapping.first || inner.getFinalBlock())
             continue;
-          if (m_inlinePublications.size() >= MAX_INLINE_PUBLICATIONS)
+          PublicationKey publication(list.nodeId, bootstrapTime, seq);
+          if (m_inlinePublications.size() >= MAX_INLINE_PUBLICATIONS &&
+              m_inlinePublications.count(publication) == 0)
             m_inlinePublications.erase(m_inlinePublications.begin());
-          m_inlinePublications.insert_or_assign({list.nodeId, bootstrapTime, seq},
-                                               std::move(outer));
+          m_inlinePublications.insert_or_assign(std::move(publication), std::move(outer));
           break;
         }
         catch (const std::exception&) {

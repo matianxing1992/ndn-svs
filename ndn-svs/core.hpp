@@ -362,6 +362,8 @@ private:
   std::optional<Interest> m_nextInterest;
   std::optional<std::pair<int, uint64_t>> m_nextTimer;
   bool m_faceFlushPending = false;
+  // Worker-owned; set when an announcement is deferred behind m_nextInterest.
+  bool m_sendAfterFlush = false;
 
   // Max suppression time; this value is roughly
   // positively correlated to the network diameter

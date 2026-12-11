@@ -28,15 +28,31 @@
 #include <ndn-cxx/util/scheduler.hpp>
 #include <ndn-cxx/util/segment-fetcher.hpp>
 
+#include <boost/asio/io_context.hpp>
+
 #include <atomic>
 #include <deque>
 #include <exception>
 #include <map>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 
 namespace ndn::svs {
+
+/**
+ * @brief A publication was rejected because temporary worker capacity is saturated.
+ *
+ * The publication was rejected before submission, so it reserved no sequence number.
+ * A caller may retry after other work retires.
+ */
+class PublicationCapacityError : public std::runtime_error
+{
+public:
+  PublicationCapacityError();
+  using std::runtime_error::runtime_error;
+};
 
 /**
  * @brief Options for SVS pub/sub constructor
@@ -132,9 +148,12 @@ public:
    * @param syncPrefix The prefix of the sync group
    * @param nodePrefix Default prefix to publish data under
    * @param face The face used to communication
-   * @param updateCallback The callback function to handle state updates
+   * @param updateCallback The callback function to handle state updates; may be empty for
+   *                       subscription-only callers
    * @param securityOptions Signing and validation for sync interests and data
    * @param dataStore Interface to store data packets
+   *
+   * Application callbacks are posted to the Face I/O context.
    */
   SVSPubSub(const Name& syncPrefix,
             const Name& nodePrefix,
@@ -142,6 +161,26 @@ public:
             UpdateCallback updateCallback,
             const SVSPubSubOptions& options = {},
             const SecurityOptions& securityOptions = SecurityOptions::DEFAULT);
+
+  /**
+   * @brief Constructor with a separate execution context for application callbacks.
+   *
+   * The caller keeps @p face and both I/O contexts alive until destruction.
+   * Transport, validation entry points, and timers use the Face context.
+   * Publication completions, updates, subscription delivery, mapping filters,
+   * and fetch-error callbacks use @p applicationIo. Both may use the same context.
+   *
+   * Serialize destruction with callbacks on both contexts. For separate threads,
+   * stop and join the transport loop before destroying the instance on the application
+   * executor. Queued Worker completions are suppressed after the instance closes.
+   */
+  SVSPubSub(const Name& syncPrefix,
+            const Name& nodePrefix,
+            ndn::Face& face,
+            UpdateCallback updateCallback,
+            const SVSPubSubOptions& options,
+            const SecurityOptions& securityOptions,
+            boost::asio::io_context& applicationIo);
 
   virtual ~SVSPubSub();
 
@@ -195,13 +234,23 @@ public:
   PublicationPreparationStats getPublicationPreparationStats() const noexcept;
 
   /** Submit an owned publication without blocking Face.
-   *  Throws if admission fails. Once admitted, @p complete is called on Face with the
-   *  committed sequence or with sequence zero and an error, unless the instance closes.
+   *  Throws if admission fails. Once admitted, @p complete is called on the application
+   *  I/O context with the committed sequence or with sequence zero and an error, unless
+   *  the instance closes.
    */
   void publishAsync(const Name& name, Buffer value, PublishCallback complete,
                     const Name& nodePrefix = EMPTY_NAME,
                     time::milliseconds freshnessPeriod = FRESH_FOREVER,
                     std::vector<Block> mappingBlocks = {});
+
+  /** Submit an owned publication if @p canCommit admits it on the worker.
+   *  The predicate runs after packet preparation, immediately before commitment.
+   *  A false result or exception completes with sequence zero and the error, without
+   *  consuming a sequence; later callback publications remain eligible.
+   */
+  void publishAsync(const Name& name, Buffer value, PublishCallback complete,
+                    const Name& nodePrefix, time::milliseconds freshnessPeriod,
+                    std::vector<Block> mappingBlocks, std::function<bool()> canCommit);
 
   /** Queue a publication and return its reserved sequence before signing and commitment.
    *  If an earlier publication fails after a sequence was exposed, this producer stops
@@ -411,11 +460,13 @@ private:
 
   SeqNo prepareAndPublish(const Name& name, span<const uint8_t> value, const Name& nodePrefix,
                           time::milliseconds freshnessPeriod, std::vector<Block> mappingBlocks,
-                          const std::shared_ptr<const void>& ticket);
+                          const std::shared_ptr<const void>& ticket,
+                          const std::function<bool()>& canCommit = {});
 
   SeqNo submitOwnedPublication(const Name& name, Buffer value, PublishCallback complete,
                                const Name& nodePrefix, time::milliseconds freshnessPeriod,
-                               std::vector<Block> mappingBlocks, PublicationMode mode);
+                               std::vector<Block> mappingBlocks, PublicationMode mode,
+                               std::function<bool()> canCommit = {});
   SeqNo submitPublication(const NodeID& node, PreparePublication prepare, PublishCallback complete,
                           Ticket ticket, PublicationMode mode);
   SeqNo publishAndWait(const NodeID& node, PreparePublication prepare);
@@ -480,7 +531,10 @@ private:
 
   // MappingList to be sent in the next update with sync interest
   MappingList m_notificationMappingList;
-  static constexpr size_t MAX_INLINE_PUBLICATION_BYTES = 1600;
+  // A publication is eligible for inline carriage up to this encoded outer Data size.
+  static constexpr size_t MAX_INLINE_PUBLICATION_BYTES = 3072;
+  // On a MappingData overflow, publications up to the former limit are packed first.
+  static constexpr size_t PREFERRED_INLINE_PUBLICATION_BYTES = 1600;
   static constexpr size_t MAX_INLINE_PUBLICATIONS = 64;
   std::map<PublicationKey, std::shared_ptr<const Data>> m_inlinePublications;
 

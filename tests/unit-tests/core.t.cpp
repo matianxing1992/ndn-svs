@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <future>
+#include <set>
 #include <thread>
 
 namespace ndn::tests {
@@ -181,7 +182,7 @@ BOOST_AUTO_TEST_CASE(RangeContinuationAndShutdown)
   runIoUntil(consumer, [&] { return sentSync(producer) || sentSync(consumer); });
   BOOST_REQUIRE(sentSync(producer) || sentSync(consumer));
   for (SeqNo i = 0; i < COUNT; ++i)
-    source.publish("/app/item", Buffer{1});
+    source.publish("/app/item/1", Buffer{1});
   // Prepare the final advertisement while Face is stopped, so the burst is one range.
   source.getSVSync().getCore().retxSyncInterest(true);
   runIoUntil(consumer, [&] { return delivered.size() >= COUNT || failures != 0; });
@@ -194,7 +195,7 @@ BOOST_AUTO_TEST_CASE(RangeContinuationAndShutdown)
   BOOST_CHECK_EQUAL(failures, 0);
 
   validator->defer = true;
-  source.publish("/app/item", Buffer{2});
+  source.publish("/app/item/2", Buffer{2});
   runIoUntil(consumer, [&] { return !validator->pending.empty(); });
   BOOST_REQUIRE_EQUAL(validator->pending.size(), 1);
   source.publish("/app/item", Buffer{3});
@@ -236,7 +237,7 @@ BOOST_AUTO_TEST_CASE(ProducerCatchUpUsesObservedSync)
       }
     }, options);
     for (SeqNo seq = 1; seq <= 3; ++seq)
-      BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{1}), seq);
+      BOOST_REQUIRE_EQUAL(source.publish("/app/item/1", Buffer{1}), seq);
     runIoUntil(consumer, [&] { return observed == 3; });
     BOOST_REQUIRE_EQUAL(observed, 3);
 
@@ -258,7 +259,7 @@ BOOST_AUTO_TEST_CASE(ProducerCatchUpUsesObservedSync)
     std::vector<SeqNo> fresh;
     auto agedOut = target.subscribeToProducerWithCatchUp(
       "/writer", [&] (const auto& item) { fresh.push_back(item.seqNo); }, 3, 1_ms);
-    BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{2}), 4);
+    BOOST_REQUIRE_EQUAL(source.publish("/app/item/2", Buffer{2}), 4);
     runIoUntil(consumer, [&] { return recovered.size() >= 3 && !fresh.empty(); });
     BOOST_REQUIRE_EQUAL(recovered.size(), 3);
     BOOST_CHECK_EQUAL(recovered.back(), 4);
@@ -485,6 +486,45 @@ BOOST_AUTO_TEST_CASE(SyncAnnouncementCancelsOnlyOwnPendingInterest)
   BOOST_CHECK_EQUAL(face.getNPendingInterests(), 0);
 }
 
+BOOST_AUTO_TEST_CASE(LocalSyncLoopbackSkipsOnlyOrigin)
+{
+  DummyClientFace face({true, true});
+  auto validatorA = std::make_shared<PublicationValidator>();
+  auto validatorB = std::make_shared<PublicationValidator>();
+  auto securityA = SecurityOptions::DEFAULT;
+  auto securityB = SecurityOptions::DEFAULT;
+  securityA.validator = validatorA;
+  securityB.validator = validatorB;
+  SVSyncCore a(face, "/local-sync", [](const auto&) {}, securityA, "/a", 42);
+  SVSyncCore b(face, "/local-sync", [](const auto&) {}, securityB, "/b", 42);
+  face.getIoContext().run_for(10ms);
+
+  a.updateSeqNo(1);
+  runIoUntil(face, [&] { return b.getSeqNo("/a") == 1; });
+  BOOST_REQUIRE_EQUAL(b.getSeqNo("/a"), 1);
+  BOOST_CHECK_EQUAL(validatorA->validated, 0);
+  BOOST_CHECK_EQUAL(validatorB->validated, 1);
+
+  b.updateSeqNo(1);
+  runIoUntil(face, [&] { return a.getSeqNo("/b") == 1; });
+  BOOST_REQUIRE_EQUAL(a.getSeqNo("/b"), 1);
+  BOOST_CHECK_EQUAL(validatorA->validated, 1);
+  BOOST_CHECK_EQUAL(validatorB->validated, 1);
+
+  const auto outgoing = std::find_if(face.sentInterests.begin(), face.sentInterests.end(),
+    [](const Interest& interest) { return Name("/local-sync").isPrefixOf(interest.getName()); });
+  BOOST_REQUIRE(outgoing != face.sentInterests.end());
+  // A network packet has no local origin marker and must still be validated.
+  const auto beforeA = validatorA->validated;
+  const auto beforeB = validatorB->validated;
+  face.receive(Interest(outgoing->wireEncode()));
+  runIoUntil(face, [&] {
+    return validatorA->validated > beforeA && validatorB->validated > beforeB;
+  });
+  BOOST_CHECK_EQUAL(validatorA->validated, beforeA + 1);
+  BOOST_CHECK_EQUAL(validatorB->validated, beforeB + 1);
+}
+
 BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
 {
   DummyClientFace face;
@@ -574,6 +614,37 @@ BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
   BOOST_CHECK(idB != std::this_thread::get_id());
 }
 
+BOOST_AUTO_TEST_CASE(IncomingBacklogLeavesPublicationCapacity)
+{
+  boost::asio::io_context io;
+  ndn::svs::detail::Worker worker(io);
+  std::vector<ndn::svs::detail::Worker::Ticket> incoming;
+  for (size_t i = 0; i < 56; ++i) {
+    auto ticket = worker.reserveIncoming();
+    BOOST_REQUIRE(ticket);
+    incoming.push_back(std::move(ticket));
+  }
+  BOOST_CHECK(!worker.reserveIncoming());
+
+  auto synchronousPublication = worker.require();
+  std::vector<ndn::svs::detail::Worker::Ticket> publications;
+  for (size_t i = 0; i < 7; ++i) {
+    auto ticket = worker.reservePublication(256);
+    BOOST_REQUIRE(ticket);
+    publications.push_back(std::move(ticket));
+  }
+  BOOST_CHECK(!worker.reservePublication(256));
+  ndn::svs::detail::Worker::ReservationStatus status;
+  BOOST_CHECK(!worker.reservePublication(256, &status));
+  BOOST_CHECK(status == ndn::svs::detail::Worker::ReservationStatus::OPERATION_LIMIT);
+  BOOST_CHECK_THROW(worker.require(), std::runtime_error);
+
+  publications.clear();
+  synchronousPublication.reset();
+  incoming.pop_back();
+  BOOST_CHECK(worker.reserveIncoming());
+}
+
 BOOST_AUTO_TEST_CASE(AsyncPublicationBacklogLeavesReceiveCapacity)
 {
   boost::asio::io_context io;
@@ -585,6 +656,9 @@ BOOST_AUTO_TEST_CASE(AsyncPublicationBacklogLeavesReceiveCapacity)
     publications.push_back(std::move(ticket));
   }
   BOOST_CHECK(!worker.reservePublication(256));
+  ndn::svs::detail::Worker::ReservationStatus status;
+  BOOST_CHECK(!worker.reservePublication(256, &status));
+  BOOST_CHECK(status == ndn::svs::detail::Worker::ReservationStatus::PUBLICATION_LIMIT);
 
   auto sync = worker.reserve();
   auto fetch = worker.reserve();
@@ -596,10 +670,69 @@ BOOST_AUTO_TEST_CASE(AsyncPublicationBacklogLeavesReceiveCapacity)
 
   DummyClientFace face(io);
   SVSPubSub publisher("/capacity", "/node", face, [] (const auto&) {});
-  auto metadata = makeBinaryBlock(ndn::tlv::Content, Buffer(8 * 1024 * 1024, 0));
-  BOOST_CHECK_THROW(publisher.publishAsync("/item", Buffer{1}, [] (auto, auto) {},
-                                           SVSPubSub::EMPTY_NAME, SVSPubSub::FRESH_FOREVER,
-                                           {std::move(metadata)}), std::runtime_error);
+  Buffer metadataValue(8 * 1024 * 1024 + 1024);
+  std::fill(metadataValue.begin(), metadataValue.end(), 0);
+  auto metadata = makeBinaryBlock(ndn::tlv::Content, metadataValue);
+  BOOST_CHECK_EXCEPTION(publisher.publishAsync("/item", Buffer{1}, [] (auto, auto) {},
+                                               SVSPubSub::EMPTY_NAME, SVSPubSub::FRESH_FOREVER,
+                                               {std::move(metadata)}),
+                        std::runtime_error, [] (const std::runtime_error& error) {
+                          return dynamic_cast<const PublicationCapacityError*>(&error) == nullptr;
+                        });
+}
+
+BOOST_AUTO_TEST_CASE(PublicationCapacityStatusesDistinguishCauses)
+{
+  using Status = ndn::svs::detail::Worker::ReservationStatus;
+  boost::asio::io_context io;
+  ndn::svs::detail::Worker worker(io);
+
+  Status status = Status::CLOSED;
+  BOOST_CHECK(!worker.reservePublication(8 * 1024 * 1024 + 1, &status));
+  BOOST_CHECK(status == Status::OVERSIZED);
+
+  auto large = worker.reservePublication(8 * 1024 * 1024 - 1, &status);
+  BOOST_REQUIRE(large);
+  BOOST_CHECK(status == Status::SUCCESS);
+  BOOST_CHECK(!worker.reservePublication(2, &status));
+  BOOST_CHECK(status == Status::BYTE_LIMIT);
+  large.reset();
+
+  worker.close();
+  BOOST_CHECK(!worker.reservePublication(1, &status));
+  BOOST_CHECK(status == Status::CLOSED);
+  BOOST_CHECK_THROW(worker.require(), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(PublicationCountSaturationThrowsCapacityError)
+{
+  DummyClientFace face;
+  std::promise<void> signingStarted;
+  std::promise<void> releaseSigning;
+  auto signing = signingStarted.get_future();
+  const auto release = releaseSigning.get_future().share();
+  bool started = false;
+  auto security = SecurityOptions::DEFAULT;
+  security.pubSigner = std::make_shared<ObservedSigner>(security.pubSigner,
+    [&] (const Data&) {
+      if (!started) {
+        started = true;
+        signingStarted.set_value();
+      }
+      release.wait_for(2s);
+    });
+  SVSPubSub source("/publication-count", "/writer", face, [] (const auto&) {}, {}, security);
+
+  source.publishAsync("/app/item", Buffer{1}, [] (SeqNo, std::exception_ptr) {});
+  BOOST_REQUIRE(signing.wait_for(2s) == std::future_status::ready);
+  for (size_t i = 1; i < 32; ++i) {
+    source.publishAsync(Name("/app/item").appendSequenceNumber(i), Buffer{1},
+                        [] (SeqNo, std::exception_ptr) {});
+  }
+  BOOST_CHECK_THROW(
+    source.publishAsync("/app/overflow", Buffer{1}, [] (SeqNo, std::exception_ptr) {}),
+    PublicationCapacityError);
+  releaseSigning.set_value();
 }
 
 BOOST_AUTO_TEST_CASE(ReservedPublicationSequenceSurvivesMixedCallers)
@@ -672,6 +805,44 @@ BOOST_AUTO_TEST_CASE(ReservedPublicationSequenceSurvivesMixedCallers)
   BOOST_CHECK(!completedAfterClose);
 }
 
+BOOST_AUTO_TEST_CASE(GuardedCallbackPublicationDoesNotConsumeSequence)
+{
+  boost::asio::io_context io;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  DummyClientFace producer(io, faceOptions), consumer(io, faceOptions);
+  producer.linkTo(consumer);
+
+  SVSPubSubOptions options;
+  options.bootstrapTime = 100;
+  SVSPubSub source("/guarded", "/writer", producer, [] (const auto&) {}, options);
+  SVSPubSub target("/guarded", "/reader", consumer, [] (const auto&) {}, options);
+
+  std::vector<Name> delivered;
+  target.subscribe("/app", [&] (const auto& item) { delivered.push_back(item.name); });
+
+  std::vector<std::pair<SeqNo, std::exception_ptr>> completed;
+  source.publishAsync("/app/rejected", Buffer{1}, [&] (SeqNo seq, std::exception_ptr error) {
+    completed.emplace_back(seq, error);
+  }, Name(), 1_s, {}, [] { return false; });
+  source.publishAsync("/app/committed", Buffer{2}, [&] (SeqNo seq, std::exception_ptr error) {
+    completed.emplace_back(seq, error);
+  }, Name(), 1_s, {}, [] { return true; });
+
+  runIoUntil(consumer, [&] { return completed.size() == 2 && delivered.size() == 1; });
+  BOOST_REQUIRE_EQUAL(completed.size(), 2);
+  BOOST_CHECK_EQUAL(completed[0].first, 0);
+  BOOST_CHECK(completed[0].second);
+  BOOST_CHECK_EQUAL(completed[1].first, 1);
+  BOOST_CHECK(!completed[1].second);
+  BOOST_REQUIRE_EQUAL(delivered.size(), 1);
+  BOOST_CHECK_EQUAL(delivered.front(), Name("/app/committed"));
+  BOOST_CHECK_EQUAL(source.getSVSync().getCore().getSeqNo("/writer"), 1);
+  const auto stats = source.getPublicationPreparationStats();
+  BOOST_CHECK_EQUAL(stats.failed, 1);
+  BOOST_CHECK_EQUAL(stats.outstanding, 0);
+}
+
 BOOST_AUTO_TEST_CASE(PublicationSyncBatchAnnouncesLatestSequence)
 {
   boost::asio::io_context io;
@@ -701,6 +872,113 @@ BOOST_AUTO_TEST_CASE(PublicationSyncBatchAnnouncesLatestSequence)
   content.parse();
   const VersionVector announced(content.get(ndn::svs::tlv::StateVector));
   BOOST_CHECK_EQUAL(announced.get("/node", 100), 3);
+}
+
+BOOST_AUTO_TEST_CASE(TransportFaceUsesApplicationCallbackLoop)
+{
+  boost::asio::io_context networkIo;
+  boost::asio::io_context applicationIo;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  DummyClientFace producer(networkIo, faceOptions), consumer(networkIo, faceOptions);
+  producer.linkTo(consumer);
+  const Name group("/split-face");
+  const Name publisher("/writer");
+  SVSPubSubOptions options;
+  options.bootstrapTime = 100;
+  options.useMappingPiggyback = true;
+  auto source = std::make_unique<SVSPubSub>(group, publisher, producer, [] (const auto&) {},
+                                          options, SecurityOptions::DEFAULT, applicationIo);
+  options.bootstrapTime = 200;
+  SVSPubSub target(group, "/reader", consumer, [] (const auto&) {},
+                   options, SecurityOptions::DEFAULT, applicationIo);
+
+  const Name name("/app/data");
+  size_t completed = 0;
+  size_t delivered = 0;
+  target.subscribe("/app", [&] (const auto& item) {
+    BOOST_CHECK(applicationIo.get_executor().running_in_this_thread());
+    BOOST_CHECK_EQUAL(item.name, name);
+    BOOST_CHECK_EQUAL(item.seqNo, 1);
+    ++delivered;
+  });
+  source->publishAsync(name, Buffer{42}, [&] (SeqNo seq, std::exception_ptr error) {
+    BOOST_CHECK(applicationIo.get_executor().running_in_this_thread());
+    BOOST_CHECK_EQUAL(seq, 1);
+    BOOST_CHECK(!error);
+    ++completed;
+  });
+  runIoUntil(consumer, [&] { return !producer.sentData.empty(); });
+  BOOST_REQUIRE(!producer.sentData.empty());
+  BOOST_CHECK_EQUAL(completed, 0);
+  BOOST_CHECK_EQUAL(delivered, 0);
+
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while ((completed != 1 || delivered != 1) && std::chrono::steady_clock::now() < deadline) {
+    networkIo.restart();
+    networkIo.run_for(10ms);
+    applicationIo.restart();
+    applicationIo.poll();
+  }
+  BOOST_REQUIRE_EQUAL(completed, 1);
+  BOOST_REQUIRE_EQUAL(delivered, 1);
+
+  source->publishAsync("/cancel", Buffer{43}, [&] (SeqNo, std::exception_ptr) {
+    BOOST_FAIL("publication callback executed after its owner was closed");
+  });
+  runIoUntil(producer, [&] { return source->getSVSync().getCore().getSeqNo(publisher) == 2; });
+  BOOST_REQUIRE_EQUAL(source->getSVSync().getCore().getSeqNo(publisher), 2);
+  source.reset();
+  applicationIo.restart();
+  applicationIo.poll();
+}
+
+BOOST_AUTO_TEST_CASE(CommittedPublicationsReleaseCreditBeforeApplicationCallback)
+{
+  boost::asio::io_context networkIo;
+  DummyClientFace::Options options;
+  options.enableRegistrationReply = true;
+  DummyClientFace face(networkIo, options);
+  const Name producer("/credit-writer");
+  SVSPubSub source("/publication-credit", producer, face, [] (const auto&) {});
+  auto& core = source.getSVSync().getCore();
+  runIoUntil(face, [&] { return !face.sentInterests.empty(); });
+  BOOST_REQUIRE(!face.sentInterests.empty());
+
+  std::vector<SeqNo> callbacks;
+  SeqNo admitted = 0;
+  for (SeqNo seq = 1; seq <= 65; ++seq) {
+    const auto name = Name("/app/credit").appendSequenceNumber(seq);
+    try {
+      source.publishAsync(name, Buffer{42},
+        [&] (SeqNo committed, std::exception_ptr failure) {
+          BOOST_CHECK(!failure);
+          callbacks.push_back(committed);
+        });
+    }
+    catch (const PublicationCapacityError& error) {
+      BOOST_CHECK_MESSAGE(admitted >= 40, error.what());
+      BOOST_CHECK_EQUAL(error.what(), "SVS worker is closed or its publication limit was reached");
+      break;
+    }
+    catch (const std::runtime_error& error) {
+      BOOST_FAIL("unexpected runtime_error: " << error.what());
+      break;
+    }
+    // A synchronous Worker command follows the publication in its queue.
+    core.setSyncInterestBatching(false);
+    BOOST_REQUIRE_EQUAL(core.getSeqNo(producer), seq);
+    admitted = seq;
+  }
+  BOOST_REQUIRE_GE(admitted, 40);
+  BOOST_REQUIRE_LE(admitted, 64);
+  BOOST_CHECK(callbacks.empty());
+
+  networkIo.restart();
+  networkIo.poll();
+  BOOST_REQUIRE_EQUAL(callbacks.size(), admitted);
+  for (SeqNo seq = 1; seq <= admitted; ++seq)
+    BOOST_CHECK_EQUAL(callbacks[seq - 1], seq);
 }
 
 BOOST_AUTO_TEST_CASE(PublicationNameIncludesSessionAndTypedSequence)
@@ -764,6 +1042,7 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
     {
       if (!m_reject.empty() && data.getName() == m_reject) {
         m_reject.clear();
+        ++m_rejectionCount;
         failure(data, security::ValidationError::INVALID_SIGNATURE);
       }
       else if (security::verifySignature(data, m_key)) {
@@ -774,14 +1053,46 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
       }
     }
 
+    size_t
+    getRejectionCount() const
+    {
+      return m_rejectionCount;
+    }
+
   private:
     security::pib::Key m_key;
     Name m_reject;
+    size_t m_rejectionCount = 0;
   };
-  enum class Case { SmallBudget, Inline, InlineRejected, Large };
-  for (const auto scenario : {Case::SmallBudget, Case::Inline, Case::InlineRejected, Case::Large}) {
-    const size_t budget = scenario == Case::SmallBudget ? 1 : 4096;
-    const Buffer payload(scenario == Case::Large ? 2048 : 1, 42);
+  constexpr size_t maxInlinePublicationBytes = 3072;
+  constexpr size_t preferredInlinePublicationBytes = 1600;
+  enum class Case {
+    SmallBudget, Inline, InlineRejected, InnerInlineRejected, Large, Partial, Mixed
+  };
+  for (const auto scenario : {Case::SmallBudget, Case::Inline, Case::InlineRejected,
+                             Case::InnerInlineRejected, Case::Large, Case::Partial, Case::Mixed}) {
+    const bool partial = scenario == Case::Partial;
+    const bool mixed = scenario == Case::Mixed;
+    const size_t budget = scenario == Case::SmallBudget ? 1
+                        : (partial ? 1400 : (mixed ? maxInlinePublicationBytes : 4096));
+    const SeqNo publications = partial ? 4 : (mixed ? 3 : 1);
+    const auto makePayload = [&] (SeqNo seq) {
+      size_t size = 1;
+      if (scenario == Case::Large)
+        size = 3200;
+      else if (scenario == Case::Inline || scenario == Case::InlineRejected)
+        size = 2048;
+      else if (partial)
+        size = 650;
+      else if (mixed)
+        size = seq == 1 ? 1800 : 400;
+      Buffer payload(size);
+      std::fill(payload.begin(), payload.end(), 42);
+      return payload;
+    };
+    std::vector<Buffer> payloads;
+    for (SeqNo seq = 1; seq <= publications; ++seq)
+      payloads.push_back(makePayload(seq));
     boost::asio::io_context io;
     DummyClientFace::Options faceOptions;
     faceOptions.enableRegistrationReply = true;
@@ -799,39 +1110,81 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
     security.dataSigner->signingInfo = security::signingByIdentity(signer);
     security.pubSigner->signingInfo = security::signingByIdentity(signer);
     SVSPubSub source(group, publisher, producer, [] (const auto&) {}, options, security);
+    if (partial || mixed) {
+      source.getSVSync().getCore().setSyncInterestBatching(true, time::milliseconds(25));
+    }
     const auto publicationName = source.getSVSync().getDataName(publisher, 100, 1);
     security.validator = std::make_shared<Verifier>(
       signer.getDefaultKey(), scenario == Case::InlineRejected ? publicationName : Name());
-    security.encapsulatedDataValidator = security.validator;
+    auto innerVerifier = std::make_shared<Verifier>(
+      signer.getDefaultKey(),
+      scenario == Case::InnerInlineRejected ?
+        Name("/app/item").appendSequenceNumber(1) : Name());
+    security.encapsulatedDataValidator = innerVerifier;
     options.bootstrapTime = 200;
     SVSPubSub target(group, "/reader", consumer, [] (const auto&) {}, options, security);
-    size_t delivered = 0;
+    std::set<SeqNo> delivered;
+    const auto appName = [] (SeqNo seq) {
+      return Name("/app/item").appendSequenceNumber(seq);
+    };
     target.subscribe("/app", [&] (const auto& item) {
-      ++delivered;
-      BOOST_CHECK_EQUAL(item.name, "/app/item");
-      BOOST_CHECK_EQUAL(item.seqNo, 1);
+      BOOST_REQUIRE_GE(item.seqNo, 1);
+      BOOST_REQUIRE_LE(item.seqNo, publications);
+      BOOST_CHECK(delivered.insert(item.seqNo).second);
+      BOOST_CHECK_EQUAL(item.name, appName(item.seqNo));
+      const auto& payload = payloads[item.seqNo - 1];
       BOOST_CHECK_EQUAL_COLLECTIONS(item.data.begin(), item.data.end(),
                                     payload.begin(), payload.end());
     });
-    BOOST_REQUIRE_EQUAL(source.publish("/app/item", payload), 1);
-    runIoUntil(consumer, [&] { return delivered == 1; });
-    BOOST_REQUIRE_EQUAL(delivered, 1);
-    const auto fetchedByName = std::any_of(consumer.sentInterests.begin(),
-      consumer.sentInterests.end(), [&] (const Interest& interest) {
-        return interest.getName() == publicationName;
-      });
-    BOOST_CHECK_EQUAL(fetchedByName, scenario != Case::Inline);
+    for (SeqNo seq = 1; seq <= publications; ++seq) {
+      BOOST_REQUIRE_EQUAL(source.publish(appName(seq), payloads[seq - 1]), seq);
+    }
+    runIoUntil(consumer, [&] { return delivered.size() == publications; });
+    BOOST_CHECK_EQUAL(innerVerifier->getRejectionCount(),
+                      scenario == Case::InnerInlineRejected ? 1 : 0);
+    BOOST_REQUIRE_EQUAL(delivered.size(), publications);
+    if (mixed) {
+      const auto outer = std::find_if(producer.sentData.begin(), producer.sentData.end(),
+        [&] (const Data& data) { return data.getName() == publicationName; });
+      BOOST_REQUIRE(outer != producer.sentData.end());
+      BOOST_CHECK_GT(outer->wireEncode().size(), preferredInlinePublicationBytes);
+      BOOST_CHECK_LE(outer->wireEncode().size(), maxInlinePublicationBytes);
+    }
+
+    std::set<SeqNo> namedFetches;
+    for (SeqNo seq = 1; seq <= publications; ++seq) {
+      BOOST_CHECK_EQUAL(delivered.count(seq), 1);
+      const auto name = source.getSVSync().getDataName(publisher, 100, seq);
+      if (std::any_of(consumer.sentInterests.begin(), consumer.sentInterests.end(),
+                      [&] (const Interest& interest) { return interest.getName() == name; }))
+        namedFetches.insert(seq);
+    }
+    if (partial) {
+      BOOST_CHECK_GT(namedFetches.size(), 0);
+      BOOST_CHECK_LT(namedFetches.size(), publications);
+    }
+    else if (mixed) {
+      // The large first publication is not inlined; both smaller later publications are.
+      BOOST_CHECK_EQUAL(namedFetches.size(), 1);
+      BOOST_CHECK_EQUAL(namedFetches.count(1), 1);
+      BOOST_CHECK_EQUAL(namedFetches.count(2), 0);
+      BOOST_CHECK_EQUAL(namedFetches.count(3), 0);
+    }
+    else {
+      BOOST_CHECK_EQUAL(namedFetches.size(), scenario == Case::Inline ? 0 : 1);
+    }
 
     size_t matchingAnnouncements = 0;
     size_t embeddedMappings = 0;
     size_t inlinePackets = 0;
+    std::set<SeqNo> inlineSeqs;
     const auto syncName = SyncProtocolCodec::makeSyncName(group, SvsProtocolVersion::V3);
     for (const auto& interest : producer.sentInterests) {
       if (!syncName.isPrefixOf(interest.getName())) {
         continue;
       }
       const auto envelope = SyncProtocolCodec::decode(interest, group, SvsProtocolVersion::V3);
-      if (envelope.stateVector.get(publisher, 100) != 1) {
+      if (envelope.stateVector.get(publisher, 100) != publications) {
         continue;
       }
       ++matchingAnnouncements;
@@ -841,16 +1194,98 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
         ++embeddedMappings;
         const MappingList mappings(block);
         for (const auto& [seq, mapping] : mappings.pairs) {
-          inlinePackets += std::count_if(mapping.second.begin(), mapping.second.end(),
+          const auto count = std::count_if(mapping.second.begin(), mapping.second.end(),
             [](const Block& item) { return item.type() == ndn::svs::tlv::InlinePublication; });
+          inlinePackets += count;
+          if (count > 0) {
+            inlineSeqs.insert(seq);
+            if (mixed) {
+              for (const auto& item : mapping.second) {
+                if (item.type() == ndn::svs::tlv::InlinePublication)
+                  BOOST_CHECK_LE(item.value_size(), preferredInlinePublicationBytes);
+              }
+            }
+          }
         }
       }
     }
     BOOST_CHECK_GT(matchingAnnouncements, 0);
     BOOST_CHECK_EQUAL(embeddedMappings > 0, budget > 1);
     BOOST_CHECK_EQUAL(inlinePackets > 0,
-                      scenario == Case::Inline || scenario == Case::InlineRejected);
+                      scenario == Case::Inline || scenario == Case::InlineRejected ||
+                        scenario == Case::InnerInlineRejected || partial || mixed);
+    if (mixed) {
+      // Smaller publications are offered first despite the larger one preceding them.
+      BOOST_CHECK_EQUAL(inlineSeqs.size(), 2);
+      BOOST_CHECK_EQUAL(inlineSeqs.count(1), 0);
+      BOOST_CHECK_EQUAL(inlineSeqs.count(2), 1);
+      BOOST_CHECK_EQUAL(inlineSeqs.count(3), 1);
+    }
   }
+}
+
+BOOST_AUTO_TEST_CASE(PendingSyncInterestPreservesInlinePublications)
+{
+  boost::asio::io_context io;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  DummyClientFace producer(io, faceOptions);
+  const Name group("/pending-inline");
+  const Name publisher("/writer");
+  SVSPubSubOptions options;
+  options.bootstrapTime = 100;
+  options.useMappingPiggyback = true;
+  SVSPubSub source(group, publisher, producer, [] (const auto&) {}, options);
+  auto& core = source.getSVSync().getCore();
+  const auto syncName = SyncProtocolCodec::makeSyncName(group, SvsProtocolVersion::V3);
+  const auto latestTransmitted = [&] {
+    for (const auto& interest : producer.sentInterests) {
+      if (!syncName.isPrefixOf(interest.getName()))
+        continue;
+      const auto envelope = SyncProtocolCodec::decode(interest, group, SvsProtocolVersion::V3);
+      if (envelope.stateVector.get(publisher, 100) == 2)
+        return true;
+    }
+    return false;
+  };
+
+  // Keep the Face stopped so the first signed piggyback Interest remains pending.
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item/1", Buffer{1}), 1);
+  core.setSyncInterestBatching(false, 0_ms);
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item/2", Buffer{2}), 2);
+  core.setSyncInterestBatching(false, 0_ms);
+
+  runIoUntil(producer, latestTransmitted);
+  BOOST_REQUIRE(latestTransmitted());
+
+  std::set<SeqNo> inlineSeqs;
+  bool latestAdvertised = false;
+  for (const auto& interest : producer.sentInterests) {
+    if (!syncName.isPrefixOf(interest.getName()))
+      continue;
+    const auto envelope = SyncProtocolCodec::decode(interest, group, SvsProtocolVersion::V3);
+    if (envelope.stateVector.get(publisher, 100) == 2)
+      latestAdvertised = true;
+    for (const auto& block : envelope.extensions) {
+      if (block.type() != ndn::svs::tlv::MappingData)
+        continue;
+      const MappingList mappings(block);
+      for (const auto& [seq, mapping] : mappings.pairs) {
+        for (const auto& item : mapping.second) {
+          if (item.type() != ndn::svs::tlv::InlinePublication)
+            continue;
+          const Data outer(item.blockFromValue());
+          BOOST_CHECK_EQUAL(outer.getName(),
+                            source.getSVSync().getDataName(publisher, 100, seq));
+          inlineSeqs.insert(seq);
+        }
+      }
+    }
+  }
+  BOOST_CHECK_MESSAGE(latestAdvertised, "latest publication state was not advertised");
+  BOOST_CHECK_EQUAL(inlineSeqs.count(1), 1);
+  BOOST_CHECK_EQUAL(inlineSeqs.count(2), 1);
+  BOOST_CHECK_EQUAL(inlineSeqs.size(), 2);
 }
 
 BOOST_AUTO_TEST_CASE(RemoteMappingFailureAndCancellation)
@@ -904,13 +1339,13 @@ BOOST_AUTO_TEST_CASE(RemoteMappingFailureAndCancellation)
   auto onPublication = [&] (const auto& data) { delivered.push_back(data.seqNo); };
   auto handle = target.subscribe("/app", onPublication);
 
-  BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{1}), 1);
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item/1", Buffer{1}), 1);
   runIoUntil(consumer, [&] { return !failures.empty(); });
   BOOST_REQUIRE_EQUAL(failures.size(), 1);
   BOOST_CHECK_EQUAL(failures.front(), failedQuery);
   BOOST_CHECK(delivered.empty());
 
-  BOOST_REQUIRE_EQUAL(source.publish("/app/item", Buffer{2}), 2);
+  BOOST_REQUIRE_EQUAL(source.publish("/app/item/2", Buffer{2}), 2);
   runIoUntil(consumer, [&] { return silentQueries != 0; });
   BOOST_REQUIRE_EQUAL(silentQueries, 1);
 
@@ -1088,7 +1523,7 @@ BOOST_AUTO_TEST_CASE(RegexSubscriptionsUseNamesAndExistingFetchPaths)
       options.bootstrapTime = 100;
       SVSPubSub source("/group", "/node", producer, [] (const auto&) {}, options);
       options.bootstrapTime = 200;
-      SVSPubSub target("/group", "/reader", consumer, [] (const auto&) {}, options);
+      SVSPubSub target("/group", "/reader", consumer, UpdateCallback{}, options);
       size_t blobs = 0, packets = 0, prefixes = 0, mappings = 0;
       const std::vector<uint8_t> payload(segmented ? 16000 : 3, 42);
       auto handle =

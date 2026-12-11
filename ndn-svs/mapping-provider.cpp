@@ -234,7 +234,7 @@ MappingProvider::validateMappingSize(const NodeID& id,
 void
 MappingProvider::onMappingQuery(const Interest& interest)
 {
-  auto ticket = m_worker->reserve();
+  auto ticket = m_worker->reserveIncoming();
   if (ticket) {
     m_worker->post([this, interest, ticket] { replyToMappingQuery(interest, ticket); }, ticket);
   }
@@ -345,7 +345,7 @@ MappingProvider::fetchMappings(const MissingDataInfo& info, const MappingListCal
     left.high = info.low + (info.high - info.low) / 2;
     right.low = left.high + 1;
     fetchMappings(left, onValidated, onTimeout, nRetries, onWorker, ticket, scope);
-    if (auto rightTicket = m_worker->reserve()) {
+    if (auto rightTicket = m_worker->reserveIncoming()) {
       fetchMappings(right, onValidated, onTimeout, nRetries, onWorker, rightTicket, scope);
     }
     else {
