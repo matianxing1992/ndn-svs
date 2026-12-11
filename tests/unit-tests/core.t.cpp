@@ -440,6 +440,51 @@ BOOST_AUTO_TEST_CASE(SyncInterestContainsDataSignedByConfiguredIdentity)
   BOOST_CHECK(security::verifySignature(data, identity.getDefaultKey()));
 }
 
+BOOST_AUTO_TEST_CASE(SyncAnnouncementCancelsOnlyOwnPendingInterest)
+{
+  boost::asio::io_context io;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  KeyChain keyChain("pib-memory:core-announcement", "tpm-memory:core-announcement");
+  DummyClientFace face(io, keyChain, faceOptions);
+  const Name syncPrefix("/announcement-cancel");
+  const auto syncName = SyncProtocolCodec::makeSyncName(syncPrefix, SvsProtocolVersion::V3);
+  SVSyncCore core(face, syncPrefix, [] (const auto&) {}, SecurityOptions::DEFAULT, "/node", 100);
+
+  const Name liveName("/announcement-cancel-live");
+  bool liveSatisfied = false;
+  face.expressInterest(Interest(liveName).setInterestLifetime(10_s),
+                       [&] (const Interest&, const Data& data) {
+                         BOOST_CHECK_EQUAL(data.getName(), liveName);
+                         liveSatisfied = true;
+                       },
+                       nullptr, nullptr);
+
+  const auto syncSent = [&] {
+    return std::any_of(face.sentInterests.begin(), face.sentInterests.end(),
+                       [&] (const Interest& interest) {
+                         return syncName.isPrefixOf(interest.getName());
+                       });
+  };
+  runIoUntil(face, syncSent);
+  BOOST_REQUIRE(syncSent());
+
+  // Drain the posted send and cancellation of the announcement before checking the table.
+  bool drained = false;
+  boost::asio::post(io, [&] { drained = true; });
+  runIoUntil(face, [&] { return drained; });
+  BOOST_REQUIRE(drained);
+  BOOST_REQUIRE_EQUAL(face.getNPendingInterests(), 1);
+
+  Data data(liveName);
+  data.setContent(Buffer{0x2a});
+  keyChain.sign(data, security::SigningInfo(security::SigningInfo::SIGNER_TYPE_SHA256));
+  face.receive(data);
+  runIoUntil(face, [&] { return liveSatisfied && face.getNPendingInterests() == 0; });
+  BOOST_CHECK(liveSatisfied);
+  BOOST_CHECK_EQUAL(face.getNPendingInterests(), 0);
+}
+
 BOOST_AUTO_TEST_CASE(IndependentWorkersShareFaceWithoutBlockingIo)
 {
   DummyClientFace face;

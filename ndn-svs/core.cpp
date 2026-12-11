@@ -448,8 +448,10 @@ SVSyncCore::flushFace()
       timer = std::exchange(m_nextTimer, std::nullopt);
       m_faceFlushPending = false;
     }
-    if (interest)
-      m_face.expressInterest(*interest, nullptr, nullptr, nullptr);
+    if (interest) {
+      // The announcement consumes no Data reply; release its local pending record after send.
+      m_face.expressInterest(*interest, nullptr, nullptr, nullptr).cancel();
+    }
     if (timer) {
       const auto [delay, generation] = *timer;
       m_retxEvent = m_scheduler.schedule(time::milliseconds(delay), [this, generation] {
