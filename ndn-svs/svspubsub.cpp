@@ -1316,7 +1316,8 @@ SVSPubSub::onSegmentsComplete(const PublicationKey& publication, uint64_t genera
     if (block.elements_size() == 0)
       return failFetch(publication);
 
-    Name name = Data(block.elements().front()).getName().getPrefix(-2);
+    Data firstPacket(block.elements().front());
+    Name name = firstPacket.getName().getPrefix(-2);
     Buffer value;
     size_t segment = 0;
     for (const auto& element : block.elements()) {
@@ -1334,7 +1335,8 @@ SVSPubSub::onSegmentsComplete(const PublicationKey& publication, uint64_t genera
     }), subscriptions.end());
     const auto ticket = m_fetches.at(publication).ticket;
     cleanUpFetch(publication);
-    deliver(publication, std::move(name), std::move(value), {}, std::move(subscriptions), ticket);
+    deliver(publication, std::move(name), std::move(value), std::move(firstPacket),
+            std::move(subscriptions), ticket);
   }
   catch (const std::exception&) {
     failFetch(publication);
@@ -1352,8 +1354,9 @@ SVSPubSub::deliver(const PublicationKey& publication, Name name, Buffer value,
     [this, publication, name = std::move(name), value = std::move(value),
      packet = std::move(packet), subscriptions = std::move(subscriptions)] {
       const std::weak_ptr<int> lifetime = m_lifetime;
-      const auto content = packet ? packet->getContent().value_bytes() : make_span(value.data(),
-                                                                                  value.size());
+      // For a reassembled publication the first packet supplies signer metadata only.
+      const auto content = packet && value.empty() ? packet->getContent().value_bytes() :
+                                                     make_span(value.data(), value.size());
       const SubscriptionData result{name, content, std::get<0>(publication),
                                     std::get<2>(publication), packet};
       for (const auto& sub : subscriptions) {

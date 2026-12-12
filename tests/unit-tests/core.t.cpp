@@ -1483,7 +1483,11 @@ BOOST_AUTO_TEST_CASE(SegmentsAreValidatedAndDeliveredOnce)
     size_t blobs = 0;
     std::map<uint64_t, size_t> segments;
     std::map<uint64_t, size_t> secondSubscriber;
+    Block firstWire, blobEvidence;
     target.subscribeToProducer("/alias", [&] (const auto& data) {
+      BOOST_REQUIRE(data.packet);
+      BOOST_CHECK_EQUAL(data.packet->getName(), Name(data.name).appendVersion(0).appendSegment(0));
+      blobEvidence = data.packet->wireEncode();
       BOOST_CHECK_EQUAL_COLLECTIONS(
         data.data.begin(), data.data.end(), payload.begin(), payload.end());
       ++blobs;
@@ -1493,6 +1497,8 @@ BOOST_AUTO_TEST_CASE(SegmentsAreValidatedAndDeliveredOnce)
       [&] (const auto& data) {
         BOOST_REQUIRE(data.packet);
         BOOST_CHECK_EQUAL(data.packet->getFinalBlock()->toSegment(), 1);
+        if (data.packet->getName()[-1].toSegment() == 0)
+          firstWire = data.packet->wireEncode();
         ++segments[data.packet->getName()[-1].toSegment()];
       },
       false,
@@ -1518,6 +1524,8 @@ BOOST_AUTO_TEST_CASE(SegmentsAreValidatedAndDeliveredOnce)
       }
     }
     BOOST_CHECK_EQUAL(blobs, reject ? 0 : 1);
+    if (!reject)
+      BOOST_CHECK(blobEvidence == firstWire);
     BOOST_CHECK_EQUAL(errors, mode == 5 ? 2 : (reject || mode == 4 ? 1 : 0));
     BOOST_CHECK_EQUAL(segments.size(), reject ? 1 : 2);
     BOOST_CHECK(segments == secondSubscriber);

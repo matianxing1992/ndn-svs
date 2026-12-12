@@ -198,7 +198,9 @@ public:
     /** @brief The sequence number of the publication */
     const SeqNo seqNo;
 
-    /** @brief Received data packet, only for "packet" subscriptions */
+    /** @brief Original inner Data, or the first segment for a reassembled publication.
+     *  Absent for mapping-only notifications. Each signature covers its own packet.
+     */
     const std::optional<Data>& packet;
   };
 
