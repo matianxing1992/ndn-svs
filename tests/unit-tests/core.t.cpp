@@ -1510,6 +1510,35 @@ BOOST_AUTO_TEST_CASE(SegmentsAreValidatedAndDeliveredOnce)
   }
 }
 
+BOOST_AUTO_TEST_CASE(SubscribeWhilePublicationIsValidating)
+{
+  boost::asio::io_context io;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  DummyClientFace producer(io, faceOptions), consumer(io, faceOptions);
+  producer.linkTo(consumer);
+  SVSPubSubOptions options;
+  options.bootstrapTime = 100;
+  SVSPubSub source("/group", "/node", producer, UpdateCallback{}, options);
+  options.bootstrapTime = 200;
+  auto security = SecurityOptions::DEFAULT;
+  auto validator = std::make_shared<PublicationValidator>();
+  validator->defer = true;
+  security.encapsulatedDataValidator = validator;
+  SVSPubSub target("/group", "/reader", consumer, UpdateCallback{}, options, security);
+  size_t original = 0, late = 0;
+  target.subscribeWithRegex(Regex("^<app><item>$"), [&] (const auto&) { ++original; });
+  io.run_for(20ms);
+  source.publish("/app/item", Buffer{1});
+  runIoUntil(consumer, [&] { return !validator->pending.empty(); });
+  BOOST_REQUIRE_EQUAL(validator->pending.size(), 1);
+  target.subscribe("/app", [&] (const auto&) { ++late; });
+  validator->pending.front()();
+  runIoUntil(consumer, [&] { return original && late; });
+  BOOST_CHECK_EQUAL(original, 1);
+  BOOST_CHECK_EQUAL(late, 1);
+}
+
 BOOST_AUTO_TEST_CASE(RegexSubscriptionsUseNamesAndExistingFetchPaths)
 {
   for (bool producerSubscription : {false, true}) {

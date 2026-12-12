@@ -433,6 +433,8 @@ private:
     bool catchUpOnly = false;
     int retriesRemaining = 0;
     time::milliseconds nextBackoff{0};
+    // Exact topic-only mapping selection and its subscription high-water mark.
+    std::optional<std::pair<Name, uint32_t>> matchedTopic = std::nullopt;
   };
 
   std::vector<Subscription> getSubscriptions(const PublicationKey& publication, const Name& name);

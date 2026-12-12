@@ -800,6 +800,7 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
 
   const PublicationKey publication(range.nodeId, range.bootstrapTime, pending.next);
   std::vector<Subscription> subscriptions;
+  std::optional<std::pair<Name, uint32_t>> matchedTopic;
   for (const auto& sub : m_producerSubscriptions) {
     if (matchesProducer(sub))
       subscriptions.push_back(sub);
@@ -840,6 +841,7 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
       }
     }
     if (accepted && isRecent) {
+      const auto subscriptionCount = m_subscriptionCount;
       for (const auto& sub : m_prefixSubscriptions) {
         if (sub.matches(mapping->first)) {
           if (sub.autofetch)
@@ -847,6 +849,10 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
           else
             deliver(publication, mapping->first, {}, std::nullopt, {sub}, update.ticket);
         }
+      }
+      if (m_producerSubscriptions.empty() && !m_opts.mappingFilter &&
+          m_opts.maxPubAge == 0_ms) {
+        matchedTopic.emplace(std::move(mapping->first), subscriptionCount);
       }
     }
   }
@@ -856,6 +862,7 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
     if (existing == m_fetches.end()) {
       auto& fetch = m_fetches.emplace(
         publication, Fetch{std::move(subscriptions), update.ticket, 0, {}}).first->second;
+      fetch.matchedTopic = std::move(matchedTopic);
       fetch.catchUpOnly = isCatchUp;
       const SVSPubSubOptions defaults;
       const bool legacyRetries = m_opts.dataRetries != defaults.dataRetries &&
@@ -873,6 +880,8 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
                                           [] (const auto& sub) { return sub.isPacketSubscription; })) {
         return false;
       }
+      // A merge invalidates the exact topic-only selection.
+      fetch.matchedTopic.reset();
       for (auto& sub : subscriptions) {
         if (std::none_of(fetch.subscriptions.begin(), fetch.subscriptions.end(),
                          [&] (const auto& other) { return other.id == sub.id; }))
@@ -979,7 +988,16 @@ SVSPubSub::getSubscriptions(const PublicationKey& publication, const Name& name)
   }
   catch (const std::out_of_range&) {
   }
-  for (const auto& queued : m_fetches.at(publication).subscriptions) {
+  const auto& fetch = m_fetches.at(publication);
+  if (const auto& matched = fetch.matchedTopic;
+      matched && hasMatchingMapping && matched->first == name &&
+      matched->second == m_subscriptionCount && !fetch.catchUpOnly &&
+      m_producerSubscriptions.empty() &&
+      std::all_of(fetch.subscriptions.begin(), fetch.subscriptions.end(),
+                  [] (const auto& sub) { return sub.active && *sub.active; })) {
+    return fetch.subscriptions;
+  }
+  for (const auto& queued : fetch.subscriptions) {
     const bool isProducer = std::any_of(m_producerSubscriptions.begin(),
                                         m_producerSubscriptions.end(),
                                         [&] (const auto& sub) { return sub.id == queued.id; });
@@ -992,7 +1010,7 @@ SVSPubSub::getSubscriptions(const PublicationKey& publication, const Name& name)
   }
   // Producer fetches reveal the application name; topic delivery still needs mappings
   // when a mapping filter or publication-age limit is configured.
-  if (!m_fetches.at(publication).catchUpOnly && !m_opts.mappingFilter && m_opts.maxPubAge == 0_ms) {
+  if (!fetch.catchUpOnly && !m_opts.mappingFilter && m_opts.maxPubAge == 0_ms) {
     for (const auto& sub : m_prefixSubscriptions) {
       if (sub.autofetch && sub.matches(name) &&
           std::none_of(subscriptions.begin(), subscriptions.end(), [&] (const auto& queued) {
