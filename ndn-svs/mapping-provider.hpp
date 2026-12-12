@@ -22,6 +22,7 @@
 
 #include <map>
 #include <mutex>
+#include <tuple>
 
 namespace ndn::svs {
 
@@ -138,11 +139,11 @@ private:
                      const TimeoutCallback& onTimeout, int nRetries, bool onWorker,
                      const std::shared_ptr<const void>& ticket, Fetcher::Scope scope = 0);
 
-  /** @brief Build and sign a one-entry mapping response, then check its encoded size. */
-  void validateMappingSize(const NodeID& id,
-                           BootstrapTime bootstrapTime,
-                           SeqNo seq,
-                           const MappingEntryPair& entry);
+  /** @brief Build and sign a one-entry mapping response, check its encoded size, and return it. */
+  std::shared_ptr<const Data> validateMappingSize(const NodeID& id,
+                                                  BootstrapTime bootstrapTime,
+                                                  SeqNo seq,
+                                                  const MappingEntryPair& entry);
 
   const std::shared_ptr<detail::Worker> m_worker;
   const bool m_ownsWorker;
@@ -155,8 +156,15 @@ private:
   std::map<NodeID, ndn::ScopedRegisteredPrefixHandle> m_interestFilters;
   std::set<NodeID> m_localNodes;
 
-  std::map<Name, MappingEntryPair> m_map;
-  std::map<Name, std::shared_ptr<const Data>> m_localMappingPackets;
+  struct MappingValue
+  {
+    MappingEntryPair entry;
+    std::shared_ptr<const Data> localReply;
+  };
+
+  using MappingKey = std::tuple<NodeID, BootstrapTime, SeqNo>;
+
+  std::map<MappingKey, MappingValue> m_map;
   std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);
 };
 

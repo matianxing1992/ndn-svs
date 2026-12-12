@@ -1026,6 +1026,24 @@ BOOST_AUTO_TEST_CASE(MappingDataUsesV3WireFormat)
   BOOST_CHECK_EQUAL(decoded.pairs.front().second.first, "/app/data");
 }
 
+BOOST_AUTO_TEST_CASE(FailedMappingReplacementKeepsSignedReply)
+{
+  DummyClientFace face;
+  size_t signatures = 0;
+  auto options = SecurityOptions::DEFAULT;
+  options.mappingSigner = std::make_shared<ObservedSigner>(
+    options.dataSigner, [&] (const Data&) { ++signatures; });
+  MappingProvider mappings("/group", "/node", face, options);
+  const MappingEntryPair original{"/app/data", {}};
+  mappings.insertMapping("/node", 42, 1, original);
+  const auto padding = name::Component(std::string(MAX_NDN_PACKET_SIZE, 'x'));
+  const MappingEntryPair oversized{"/other", {padding}};
+  BOOST_CHECK_THROW(mappings.insertMapping("/node", 42, 1, oversized), std::length_error);
+  BOOST_CHECK(mappings.getMapping("/node", 42, 1) == original);
+  mappings.insertMapping("/node", 42, 1, original);
+  BOOST_CHECK_EQUAL(signatures, 2);
+}
+
 BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
 {
   class Verifier : public BaseValidator

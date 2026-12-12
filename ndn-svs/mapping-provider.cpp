@@ -26,14 +26,6 @@
 
 namespace ndn::svs {
 
-static inline Name
-makeMappingKey(const NodeID& nodeId, BootstrapTime bootstrapTime, SeqNo seqNo)
-{
-  return Name(nodeId)
-    .append(name::Component::fromNumber(bootstrapTime, ndn::tlv::TimestampNameComponent))
-    .appendSequenceNumber(seqNo);
-}
-
 MappingList::MappingList(const NodeID& nid, SvsProtocolVersion version)
   : nodeId(nid)
   , m_version(version)
@@ -190,26 +182,33 @@ MappingProvider::insertMapping(const NodeID& nodeId,
     m_worker->call([&] { insertMapping(nodeId, bootstrapTime, seqNo, entry); });
     return;
   }
-  const auto key = makeMappingKey(nodeId, bootstrapTime, seqNo);
-  auto packet = m_localMappingPackets.find(key);
-  if (packet != m_localMappingPackets.end() &&
-      MappingList(packet->second->getContent().blockFromValue(), m_version).pairs.front().second !=
-        entry) {
-    m_localMappingPackets.erase(packet);
-    packet = m_localMappingPackets.end();
+  const MappingKey key{nodeId, bootstrapTime, seqNo};
+  const bool isLocal = m_localNodes.count(nodeId) != 0;
+  auto it = m_map.find(key);
+  if (it != m_map.end() && it->second.entry == entry &&
+      (it->second.localReply || !isLocal)) {
+    return;
   }
-  if (packet == m_localMappingPackets.end() && m_localNodes.count(nodeId) != 0)
-    validateMappingSize(nodeId, bootstrapTime, seqNo, entry);
-  m_map[key] = entry;
+
+  std::shared_ptr<const Data> localReply;
+  if (isLocal)
+    localReply = validateMappingSize(nodeId, bootstrapTime, seqNo, entry);
+
+  if (it == m_map.end())
+    m_map.emplace(key, MappingValue{entry, std::move(localReply)});
+  else
+    it->second = MappingValue{entry, std::move(localReply)};
 }
 
 MappingEntryPair
 MappingProvider::getMapping(const NodeID& nodeId, BootstrapTime bootstrapTime, const SeqNo& seqNo)
 {
-  return m_worker->call([&] { return m_map.at(makeMappingKey(nodeId, bootstrapTime, seqNo)); });
+  return m_worker->call([&] {
+    return m_map.at(MappingKey{nodeId, bootstrapTime, seqNo}).entry;
+  });
 }
 
-void
+std::shared_ptr<const Data>
 MappingProvider::validateMappingSize(const NodeID& id,
                                      BootstrapTime bootstrapTime,
                                      SeqNo seq,
@@ -225,10 +224,12 @@ MappingProvider::validateMappingSize(const NodeID& id,
   const auto& signer = m_securityOptions.mappingSigner ? m_securityOptions.mappingSigner
                                                        : m_securityOptions.dataSigner;
   signer->sign(data);
-  if (data.wireEncode().size() > ndn::MAX_NDN_PACKET_SIZE)
+  const auto& wire = data.wireEncode();
+  if (wire.size() > ndn::MAX_NDN_PACKET_SIZE)
     NDN_THROW(std::length_error("publication mapping exceeds the packet size limit"));
-  m_localMappingPackets[makeMappingKey(id, bootstrapTime, seq)] =
-    std::make_shared<Data>(std::move(data));
+  if (wire.getBuffer()->size() > wire.size())
+    data.wireDecode(Block(span<const uint8_t>(wire.data(), wire.size())));
+  return std::make_shared<Data>(std::move(data));
 }
 
 void
@@ -255,6 +256,14 @@ MappingProvider::replyToMappingQuery(const Interest& interest,
   if (m_localNodes.count(query.nodeId) == 0)
     return;
 
+  if (query.low == query.high) {
+    const auto packet = m_map.find(MappingKey{query.nodeId, query.bootstrapTime, query.low});
+    if (packet != m_map.end() && packet->second.localReply) {
+      m_worker->onFace([this, data = packet->second.localReply] { m_face.put(*data); }, ticket);
+      return;
+    }
+  }
+
   MappingList queryResponse(query.nodeId, m_version);
 
   for (SeqNo i = query.low;; ++i) {
@@ -271,15 +280,6 @@ MappingProvider::replyToMappingQuery(const Interest& interest,
   // Don't reply if we have nothing
   if (queryResponse.pairs.empty())
     return;
-
-  if (query.low == query.high) {
-    const auto packet =
-      m_localMappingPackets.find(makeMappingKey(query.nodeId, query.bootstrapTime, query.low));
-    if (packet != m_localMappingPackets.end()) {
-      m_worker->onFace([this, data = packet->second] { m_face.put(*data); }, ticket);
-      return;
-    }
-  }
 
   Data data(interest.getName());
   data.setContent(queryResponse.encode());
