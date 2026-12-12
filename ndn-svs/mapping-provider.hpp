@@ -162,7 +162,8 @@ private:
     std::shared_ptr<const Data> localReply;
   };
 
-  using MappingKey = std::tuple<NodeID, BootstrapTime, SeqNo>;
+  // Numeric fields first so NodeID comparisons occur only on exact seq/epoch ties.
+  using MappingKey = std::tuple<SeqNo, BootstrapTime, NodeID>;
 
   std::map<MappingKey, MappingValue> m_map;
   std::shared_ptr<int> m_lifetime = std::make_shared<int>(0);

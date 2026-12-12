@@ -182,7 +182,7 @@ MappingProvider::insertMapping(const NodeID& nodeId,
     m_worker->call([&] { insertMapping(nodeId, bootstrapTime, seqNo, entry); });
     return;
   }
-  const MappingKey key{nodeId, bootstrapTime, seqNo};
+  const MappingKey key{seqNo, bootstrapTime, nodeId};
   const bool isLocal = m_localNodes.count(nodeId) != 0;
   auto it = m_map.find(key);
   if (it != m_map.end() && it->second.entry == entry &&
@@ -204,7 +204,7 @@ MappingEntryPair
 MappingProvider::getMapping(const NodeID& nodeId, BootstrapTime bootstrapTime, const SeqNo& seqNo)
 {
   return m_worker->call([&] {
-    return m_map.at(MappingKey{nodeId, bootstrapTime, seqNo}).entry;
+    return m_map.at(MappingKey{seqNo, bootstrapTime, nodeId}).entry;
   });
 }
 
@@ -257,7 +257,7 @@ MappingProvider::replyToMappingQuery(const Interest& interest,
     return;
 
   if (query.low == query.high) {
-    const auto packet = m_map.find(MappingKey{query.nodeId, query.bootstrapTime, query.low});
+    const auto packet = m_map.find(MappingKey{query.low, query.bootstrapTime, query.nodeId});
     if (packet != m_map.end() && packet->second.localReply) {
       m_worker->onFace([this, data = packet->second.localReply] { m_face.put(*data); }, ticket);
       return;
