@@ -135,6 +135,12 @@ struct SVSPubSubOptions
    * if the outer packet is later rejected. Delivery requires both approvals.
    */
   bool parallelInlineValidation = false;
+
+  /**
+   * Skip sending unsegmented Data at publication time. Pending Interests
+   * may need retransmission. Inline delivery and named fetch remain available.
+   */
+  bool suppressUnsolicitedData = false;
 };
 
 /**

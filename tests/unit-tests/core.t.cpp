@@ -933,6 +933,55 @@ BOOST_AUTO_TEST_CASE(TransportFaceUsesApplicationCallbackLoop)
   applicationIo.poll();
 }
 
+BOOST_AUTO_TEST_CASE(UnsolicitedPublicationDataRespectsSuppression)
+{
+  const Name group("/unsolicited");
+  const Name producer("/writer");
+  const auto syncName = SyncProtocolCodec::makeSyncName(group, SvsProtocolVersion::V3);
+  for (bool suppress : {false, true}) {
+    boost::asio::io_context io;
+    DummyClientFace::Options faceOptions;
+    faceOptions.enableRegistrationReply = true;
+    DummyClientFace face(io, faceOptions);
+    SVSPubSubOptions options;
+    options.bootstrapTime = 100;
+    options.useMappingPiggyback = true;
+    BOOST_REQUIRE(!options.suppressUnsolicitedData);
+    options.suppressUnsolicitedData = suppress;
+    SVSPubSub source(group, producer, face, [] (const auto&) {}, options);
+    const auto name = source.getSVSync().getDataName(producer, 100, 1);
+    BOOST_REQUIRE_EQUAL(source.publish("/app/data", Buffer{42}), 1);
+    const auto announced = [&] {
+      for (const auto& interest : face.sentInterests) {
+        if (syncName.isPrefixOf(interest.getName())) {
+          const auto envelope = SyncProtocolCodec::decode(interest, group, SvsProtocolVersion::V3);
+          if (envelope.stateVector.get(producer, 100) == 1)
+            return true;
+        }
+      }
+      return false;
+    };
+    runIoUntil(face, announced);
+    BOOST_REQUIRE(announced());
+    io.restart();
+    io.poll();
+    if (!suppress) {
+      BOOST_REQUIRE_EQUAL(face.sentData.size(), 1);
+      BOOST_CHECK_EQUAL(face.sentData.front().getName(), name);
+      continue;
+    }
+    BOOST_REQUIRE(face.sentData.empty());
+    const auto stored = source.getSVSync().getDataStore().find(Interest(name));
+    BOOST_REQUIRE(stored);
+    for (size_t count = 1; count <= 2; ++count) {
+      face.receive(Interest(name));
+      runIoUntil(face, [&] { return face.sentData.size() == count; });
+      BOOST_REQUIRE_EQUAL(face.sentData.size(), count);
+      BOOST_CHECK(face.sentData.back().wireEncode() == stored->wireEncode());
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(CommittedPublicationsReleaseCreditBeforeApplicationCallback)
 {
   boost::asio::io_context networkIo;
@@ -1141,6 +1190,7 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
     SVSPubSubOptions options;
     options.bootstrapTime = 100;
     options.useMappingPiggyback = true;
+    options.suppressUnsolicitedData = parallel;
     options.maxApplicationParametersSize = budget;
     KeyChain keys("pib-memory:", "tpm-memory:");
     const auto signer = keys.createIdentity("/mapping-budget/signer");

@@ -586,7 +586,7 @@ SVSPubSub::commitPublication(const NodeID& nid, SeqNo seqNo, const Name& name,
   for (const auto& packet : packets)
     m_svsync.getDataStore().insert(*packet);
   m_svsync.getCore().updateSeqNo(seqNo, nid);
-  if (unsolicited)
+  if (unsolicited && !m_opts.suppressUnsolicitedData)
     m_worker->onFace([this, unsolicited] { m_face.put(*unsolicited); }, ticket);
 }
 
