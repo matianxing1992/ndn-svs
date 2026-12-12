@@ -1539,6 +1539,36 @@ BOOST_AUTO_TEST_CASE(SubscribeWhilePublicationIsValidating)
   BOOST_CHECK_EQUAL(late, 1);
 }
 
+BOOST_AUTO_TEST_CASE(RegexSubscriptionMatchesWholeComponentSequences)
+{
+  boost::asio::io_context io;
+  DummyClientFace::Options faceOptions;
+  faceOptions.enableRegistrationReply = true;
+  DummyClientFace producer(io, faceOptions), consumer(io, faceOptions);
+  producer.linkTo(consumer);
+  SVSPubSubOptions options;
+  options.bootstrapTime = 100;
+  SVSPubSub source("/group", "/node", producer, UpdateCallback{}, options);
+  options.bootstrapTime = 200;
+  SVSPubSub target("/group", "/reader", consumer, UpdateCallback{}, options);
+  const auto literal = Regex::fromName(Name("/app/item-1"))->getExpr().substr(1);
+  Regex pattern("^(<>*)" + literal + "(<>*)$");
+  std::set<Name> expected, received;
+  target.subscribeWithRegex(pattern, [&] (const auto& item) { received.insert(item.name); });
+  io.run_for(20ms);
+  for (const Name& name : std::vector<Name>{"/app/item-1", "/node/app/item-1/tail",
+                                           "/app/app/item-1", "/app/other/item-1",
+                                           "/app/item-10", "/32=app/item-1"}) {
+    if (pattern.match(name))
+      expected.insert(name);
+    source.publish(name, Buffer{1});
+  }
+  io.restart();
+  io.run_for(150ms);
+  BOOST_REQUIRE_EQUAL(expected.size(), 3);
+  BOOST_CHECK(received == expected);
+}
+
 BOOST_AUTO_TEST_CASE(RegexSubscriptionsUseNamesAndExistingFetchPaths)
 {
   for (bool producerSubscription : {false, true}) {

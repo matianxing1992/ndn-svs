@@ -21,7 +21,9 @@
 #include <ndn-cxx/security/certificate-fetcher-offline.hpp>
 #include <ndn-cxx/util/segment-fetcher.hpp>
 
+#include <algorithm>
 #include <limits>
+#include <string_view>
 
 namespace ndn::svs {
 
@@ -138,7 +140,50 @@ isTemporaryPublicationCapacity(detail::Worker::ReservationStatus status)
          status == Status::BYTE_LIMIT;
 }
 
+// Recognize only ^(<>*)<literal>...(<>*)$. An empty result keeps the regex matcher.
+Name
+getLiteralInfix(std::string_view expr)
+{
+  constexpr std::string_view prefix = "^(<>*)";
+  constexpr std::string_view suffix = "(<>*)$";
+  constexpr std::string_view allowed =
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+  if (expr.size() <= prefix.size() + suffix.size() ||
+      expr.substr(0, prefix.size()) != prefix || expr.substr(expr.size() - suffix.size()) != suffix)
+    return {};
+
+  expr.remove_prefix(prefix.size());
+  expr.remove_suffix(suffix.size());
+  Name infix;
+  while (!expr.empty()) {
+    const auto close = expr.find('>');
+    if (expr.front() != '<' || close == std::string_view::npos)
+      return {};
+    const auto literal = expr.substr(1, close - 1);
+    const auto value = literal.substr(literal.substr(0, 2) == "8=" ? 2 : 0);
+    if (value.empty() || value.find_first_not_of(allowed) != std::string_view::npos)
+      return {};
+    // ndn-cxx matches the component URI in the active canonical or alternate format.
+    const name::Component component(value);
+    if (component.toUri() != literal)
+      return {};
+    infix.append(component);
+    expr.remove_prefix(close + 1);
+  }
+  return infix;
+}
+
 } // namespace
+
+bool
+SVSPubSub::Subscription::matches(const Name& name) const
+{
+  if (!regex)
+    return prefix.isPrefixOf(name);
+  if (prefix.empty())
+    return regex->match(name);
+  return std::search(name.begin(), name.end(), prefix.begin(), prefix.end()) != name.end();
+}
 
 PublicationCapacityError::PublicationCapacityError()
   : std::runtime_error("SVS worker is closed or its publication limit was reached")
@@ -610,8 +655,10 @@ SVSPubSub::subscribeWithRegex(const Regex& regex, const SubscriptionCallback& ca
 {
   return m_worker->call([&] {
     auto matcher = std::make_shared<Regex>(regex.getExpr());
+    auto infix = getLiteralInfix(regex.getExpr());
     uint32_t handle = ++m_subscriptionCount;
-    Subscription sub{handle, Name(), callback, packets, false, std::move(matcher)};
+    Subscription sub{handle, std::move(infix), callback, packets, false,
+                    std::move(matcher)};
     sub.autofetch = autofetch;
     m_prefixSubscriptions.push_back(std::move(sub));
     return handle;

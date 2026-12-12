@@ -357,7 +357,7 @@ private:
   struct Subscription
   {
     uint32_t id;
-    Name prefix;
+    Name prefix; ///< For regex subscriptions, the literal infix if recognized.
     SubscriptionCallback callback;
     bool isPacketSubscription;
     bool prefetch;
@@ -366,11 +366,7 @@ private:
     bool catchUp = false;
     bool autofetch = true;
 
-    bool
-    matches(const Name& name) const
-    {
-      return regex ? regex->match(name) : prefix.isPrefixOf(name);
-    }
+    bool matches(const Name& name) const;
   };
 
   using PublicationKey = std::tuple<Name, BootstrapTime, SeqNo>;
