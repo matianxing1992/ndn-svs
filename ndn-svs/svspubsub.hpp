@@ -128,6 +128,13 @@ struct SVSPubSubOptions
   time::milliseconds publicationFetchMaxBackoff = 2_s;
   /** Maximum number of concurrently active publication fetches. */
   uint16_t publicationFetchWindow = 10;
+
+  /**
+   * Validate both layers of an inline SVS v3 publication concurrently.
+   * Enable only for independent validators. Inner validation may start even
+   * if the outer packet is later rejected. Delivery requires both approvals.
+   */
+  bool parallelInlineValidation = false;
 };
 
 /**
@@ -479,6 +486,10 @@ private:
 
   void fetchPublication(const PublicationKey& publication, int retries, int validationRetries,
                         bool allowInline = true);
+  void validateInline(const PublicationKey& publication, uint64_t generation,
+                      const std::shared_ptr<const Data>& outer, int retries, int validationRetries);
+  void deliverUnsegmented(const PublicationKey& publication, const Data& inner,
+                          const Ticket& ticket);
   void retryPublicationFetch(const PublicationKey& publication, uint64_t generation,
                              int innerRetries, int validationRetries);
   void onSyncData(const Data& data, const PublicationKey& publication,

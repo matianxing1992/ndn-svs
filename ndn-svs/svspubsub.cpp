@@ -1086,12 +1086,77 @@ SVSPubSub::fetchPublication(const PublicationKey& publication, int retries, int 
   auto inlinePublication = m_inlinePublications.extract(publication);
   auto hint = allowInline && !inlinePublication.empty() ?
                 std::move(inlinePublication.mapped()) : nullptr;
+  if (hint && m_opts.parallelInlineValidation &&
+      m_opts.syncProtocol.version == SvsProtocolVersion::V3 &&
+      m_securityOptions.validator && m_securityOptions.encapsulatedDataValidator) {
+    validateInline(publication, generation, hint, retries, validationRetries);
+    return;
+  }
   const bool usedInline = hint != nullptr;
   m_svsync.fetchData(node, epoch, seq,
     [this, publication, generation, retries, validationRetries, usedInline] (const Data& data) {
       onSyncData(data, publication, generation, retries, validationRetries, usedInline);
     }, onValidationFailure, onTimeout, retries, fetch.ticket, m_subscriptionScope,
     std::move(hint));
+}
+
+void
+SVSPubSub::validateInline(const PublicationKey& publication, uint64_t generation,
+                          const std::shared_ptr<const Data>& outer, int retries,
+                          int validationRetries)
+{
+  // recvExtraBlock checked both names, content type and absence of segmentation.
+  // The publication owns its window slot until both checks finish or we retry.
+  const auto ticket = m_fetches.at(publication).ticket;
+  auto inner = std::make_shared<const Data>(outer->getContent().blockFromValue());
+  struct Approvals
+  {
+    bool outer = false;
+    bool inner = false;
+  };
+  auto complete = [this, worker = std::weak_ptr(m_worker), publication, generation, retries,
+                   validationRetries, ticket, inner, approvals = std::make_shared<Approvals>()]
+                  (bool isOuter, bool valid) {
+    if (auto owner = worker.lock()) {
+      owner->post([this, publication, generation, retries, validationRetries, ticket, inner,
+                   approvals, isOuter, valid] {
+        if (!isCurrent(publication, generation))
+          return;
+        auto& approved = isOuter ? approvals->outer : approvals->inner;
+        if (approved)
+          return;
+        if (!valid) {
+          fetchPublication(publication, retries, validationRetries, false);
+          return;
+        }
+        approved = true;
+        if (approvals->outer && approvals->inner)
+          deliverUnsegmented(publication, *inner, ticket);
+      }, ticket);
+    }
+  };
+  m_worker->onFace([outerValidator = m_securityOptions.validator,
+                    innerValidator = m_securityOptions.encapsulatedDataValidator,
+                    outer, inner, complete] {
+    auto check = [complete] (const auto& validator, const auto& packet, bool isOuter) {
+      try {
+        validator->validate(*packet, [complete, packet, isOuter] (const Data& validated) {
+          bool matches = false;
+          try {
+            matches = validated.wireEncode() == packet->wireEncode();
+          }
+          catch (const std::exception&) {
+          }
+          complete(isOuter, matches);
+        }, [complete, isOuter] (const Data&, const auto&) { complete(isOuter, false); });
+      }
+      catch (const std::exception&) {
+        complete(isOuter, false);
+      }
+    };
+    check(outerValidator, outer, true);
+    check(innerValidator, inner, false);
+  }, ticket);
 }
 
 void
@@ -1165,10 +1230,7 @@ SVSPubSub::onSyncData(const Data& firstData, const PublicationKey& publication, 
         failFetch(publication);
         return;
       }
-      auto name = innerData.getName();
-      auto subscriptions = getSubscriptions(publication, name);
-      cleanUpFetch(publication);
-      deliver(publication, std::move(name), {}, innerData, std::move(subscriptions), ticket);
+      deliverUnsegmented(publication, innerData, ticket);
     };
     if (!m_securityOptions.encapsulatedDataValidator) {
       accept(innerData);
@@ -1211,6 +1273,16 @@ SVSPubSub::onSyncData(const Data& firstData, const PublicationKey& publication, 
   catch (const std::exception&) {
     failFetch(publication);
   }
+}
+
+void
+SVSPubSub::deliverUnsegmented(const PublicationKey& publication, const Data& inner,
+                              const Ticket& ticket)
+{
+  auto name = inner.getName();
+  auto subscriptions = getSubscriptions(publication, name);
+  cleanUpFetch(publication);
+  deliver(publication, std::move(name), {}, inner, std::move(subscriptions), ticket);
 }
 
 void

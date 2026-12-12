@@ -1054,6 +1054,10 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
     {
     }
 
+    Name hold;
+    std::function<void()> resume;
+    std::optional<Data> substitute;
+
     void
     validate(const Data& data, const security::DataValidationSuccessCallback& success,
              const security::DataValidationFailureCallback& failure) override
@@ -1064,7 +1068,14 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
         failure(data, security::ValidationError::INVALID_SIGNATURE);
       }
       else if (security::verifySignature(data, m_key)) {
-        success(data);
+        if (substitute && substitute->getName() == data.getName()) {
+          success(*substitute);
+          substitute.reset();
+        }
+        else if (!hold.empty() && data.getName() == hold)
+          resume = [success, data] { success(data); };
+        else
+          success(data);
       }
       else {
         failure(data, security::ValidationError::INVALID_SIGNATURE);
@@ -1085,10 +1096,19 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
   constexpr size_t maxInlinePublicationBytes = 3072;
   constexpr size_t preferredInlinePublicationBytes = 1600;
   enum class Case {
-    SmallBudget, Inline, InlineRejected, InnerInlineRejected, Large, Partial, Mixed
+    SmallBudget, Inline, InlineRejected, InnerInlineRejected, Parallel, OuterRejected,
+    InnerRejected, Substituted, Large, Partial, Mixed
   };
   for (const auto scenario : {Case::SmallBudget, Case::Inline, Case::InlineRejected,
-                             Case::InnerInlineRejected, Case::Large, Case::Partial, Case::Mixed}) {
+                             Case::InnerInlineRejected, Case::Parallel, Case::OuterRejected,
+                             Case::InnerRejected, Case::Substituted, Case::Large,
+                             Case::Partial, Case::Mixed}) {
+    const bool parallel = scenario == Case::Parallel || scenario == Case::OuterRejected ||
+                          scenario == Case::InnerRejected || scenario == Case::Substituted;
+    const bool rejectOuter = scenario == Case::InlineRejected || scenario == Case::OuterRejected;
+    const bool rejectInner = scenario == Case::InnerInlineRejected ||
+                             scenario == Case::InnerRejected;
+    const bool acceptInline = scenario == Case::Inline || scenario == Case::Parallel;
     const bool partial = scenario == Case::Partial;
     const bool mixed = scenario == Case::Mixed;
     const size_t budget = scenario == Case::SmallBudget ? 1
@@ -1098,7 +1118,7 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
       size_t size = 1;
       if (scenario == Case::Large)
         size = 3200;
-      else if (scenario == Case::Inline || scenario == Case::InlineRejected)
+      else if (acceptInline || rejectOuter)
         size = 2048;
       else if (partial)
         size = 650;
@@ -1132,12 +1152,22 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
       source.getSVSync().getCore().setSyncInterestBatching(true, time::milliseconds(25));
     }
     const auto publicationName = source.getSVSync().getDataName(publisher, 100, 1);
-    security.validator = std::make_shared<Verifier>(
-      signer.getDefaultKey(), scenario == Case::InlineRejected ? publicationName : Name());
+    auto outerVerifier = std::make_shared<Verifier>(
+      signer.getDefaultKey(), rejectOuter ? publicationName : Name());
+    security.validator = outerVerifier;
     auto innerVerifier = std::make_shared<Verifier>(
-      signer.getDefaultKey(),
-      scenario == Case::InnerInlineRejected ?
-        Name("/app/item").appendSequenceNumber(1) : Name());
+      signer.getDefaultKey(), rejectInner ? Name("/app/item").appendSequenceNumber(1) : Name());
+    if (parallel)
+      options.parallelInlineValidation = true;
+    if (scenario == Case::Substituted) {
+      auto& other = innerVerifier->substitute.emplace(Name("/app/item").appendSequenceNumber(1));
+      other.setContent("different signed payload");
+      keys.sign(other, security::signingByIdentity(signer));
+    }
+    if (acceptInline) {
+      outerVerifier->hold = publicationName;
+      innerVerifier->hold = Name("/app/item").appendSequenceNumber(1);
+    }
     security.encapsulatedDataValidator = innerVerifier;
     options.bootstrapTime = 200;
     SVSPubSub target(group, "/reader", consumer, [] (const auto&) {}, options, security);
@@ -1157,9 +1187,30 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
     for (SeqNo seq = 1; seq <= publications; ++seq) {
       BOOST_REQUIRE_EQUAL(source.publish(appName(seq), payloads[seq - 1]), seq);
     }
+    if (acceptInline) {
+      runIoUntil(consumer, [&] {
+        return outerVerifier->resume && (!parallel || innerVerifier->resume);
+      });
+      BOOST_REQUIRE(outerVerifier->resume);
+      if (!parallel) {
+        BOOST_CHECK(!innerVerifier->resume);
+        outerVerifier->resume();
+        runIoUntil(consumer, [&] { return innerVerifier->resume != nullptr; });
+      }
+      BOOST_REQUIRE(outerVerifier->resume && innerVerifier->resume);
+      innerVerifier->resume();
+      if (parallel) {
+        innerVerifier->resume();
+        consumer.getIoContext().restart();
+        consumer.getIoContext().run_for(20ms);
+        BOOST_CHECK(delivered.empty());
+        outerVerifier->resume();
+      }
+    }
     runIoUntil(consumer, [&] { return delivered.size() == publications; });
-    BOOST_CHECK_EQUAL(innerVerifier->getRejectionCount(),
-                      scenario == Case::InnerInlineRejected ? 1 : 0);
+    BOOST_CHECK_EQUAL(outerVerifier->getRejectionCount(), rejectOuter ? 1 : 0);
+    BOOST_CHECK(!innerVerifier->substitute);
+    BOOST_CHECK_EQUAL(innerVerifier->getRejectionCount(), rejectInner ? 1 : 0);
     BOOST_REQUIRE_EQUAL(delivered.size(), publications);
     if (mixed) {
       const auto outer = std::find_if(producer.sentData.begin(), producer.sentData.end(),
@@ -1189,7 +1240,7 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
       BOOST_CHECK_EQUAL(namedFetches.count(3), 0);
     }
     else {
-      BOOST_CHECK_EQUAL(namedFetches.size(), scenario == Case::Inline ? 0 : 1);
+      BOOST_CHECK_EQUAL(namedFetches.size(), acceptInline ? 0 : 1);
     }
 
     size_t matchingAnnouncements = 0;
@@ -1230,8 +1281,7 @@ BOOST_AUTO_TEST_CASE(MappingBudgetPreservesNamedPublicationRetrieval)
     BOOST_CHECK_GT(matchingAnnouncements, 0);
     BOOST_CHECK_EQUAL(embeddedMappings > 0, budget > 1);
     BOOST_CHECK_EQUAL(inlinePackets > 0,
-                      scenario == Case::Inline || scenario == Case::InlineRejected ||
-                        scenario == Case::InnerInlineRejected || partial || mixed);
+                      parallel || acceptInline || rejectOuter || rejectInner || partial || mixed);
     if (mixed) {
       // Smaller publications are offered first despite the larger one preceding them.
       BOOST_CHECK_EQUAL(inlineSeqs.size(), 2);
