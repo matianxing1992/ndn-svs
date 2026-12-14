@@ -484,7 +484,8 @@ SVSPubSub::prepareAndPublish(const Name& name, span<const uint8_t> value, const 
   if (previous == std::numeric_limits<SeqNo>::max())
     NDN_THROW(std::overflow_error("publication sequence number is exhausted"));
   const SeqNo seqNo = previous + 1;
-  const auto limit = std::min(m_opts.maxPacketSize, ndn::MAX_NDN_PACKET_SIZE);
+  const auto limit = std::min(std::min(m_opts.maxPacketSize, ndn::MAX_NDN_PACKET_SIZE),
+                              MAX_SIGNED_PUBLICATION_SIZE);
   const auto outerName = m_svsync.getDataName(nid, bootstrapTime, seqNo);
   std::shared_ptr<const Data> outer;
   std::vector<std::shared_ptr<const Data>> packets;
@@ -563,7 +564,8 @@ SVSPubSub::publishPacket(const Data& data, const Name& nodePrefix, std::vector<B
                                            std::max(data.getFreshnessPeriod(), 1_ms),
                                            m_svsync.getDataName(nid, bootstrap, seqNo),
                                            std::nullopt, std::nullopt, ndn::tlv::Data,
-                                           m_opts.maxPacketSize);
+                                           std::min(m_opts.maxPacketSize,
+                                                    MAX_SIGNED_PUBLICATION_SIZE));
     if (!outer)
       NDN_THROW(std::length_error("publication exceeds the packet size limit"));
     commitPublication(nid, seqNo, data.getName(), std::move(mappingBlocks),

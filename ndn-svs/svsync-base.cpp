@@ -76,7 +76,8 @@ SVSyncBase::SVSyncBase(const Name& syncPrefix, const Name& dataPrefix, const Nod
       if (lifetime.expired())
         registration->unregister();
     },
-    [] (auto&&...) {});
+    [] (auto&&...) {},
+    m_securityOptions.interestSigner->signingInfo);
   m_registeredDataPrefix = *registration;
 }
 

@@ -521,6 +521,10 @@ private:
 public:
   static inline const Name EMPTY_NAME;
   static constexpr size_t MAX_DATA_SIZE = 8000;
+  // The stream receive limit includes the LP envelope. Reserve room for its
+  // metadata around signed publication Data so an accepted Data packet does
+  // not become an undecodable 8800-byte frame.
+  static constexpr size_t MAX_SIGNED_PUBLICATION_SIZE = 8192;
   static constexpr time::milliseconds FRESH_FOREVER = time::years(10000); // well ...
 
 private:

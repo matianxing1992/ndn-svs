@@ -135,7 +135,8 @@ SVSyncCore::SVSyncCore(ndn::Face& face,
       // Throw after the registration callback returns.
       m_registrationFailureEvent =
         m_scheduler.schedule(0_ms, [] { NDN_THROW(Error("Failed to register sync prefix")); });
-    });
+    },
+    m_securityOptions.interestSigner->signingInfo);
   m_syncRegisteredPrefix = *registration;
 }
 

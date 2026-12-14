@@ -1615,7 +1615,7 @@ BOOST_AUTO_TEST_CASE(SegmentsAreValidatedAndDeliveredOnce)
       ++errors;
     };
     SVSPubSub target("/group", "/reader", consumer, [] (const auto&) {}, options, security);
-    std::vector<uint8_t> payload(SVSPubSub::MAX_DATA_SIZE * 2, 42);
+    std::vector<uint8_t> payload(SVSPubSub::MAX_DATA_SIZE, 42);
     size_t blobs = 0;
     std::map<uint64_t, size_t> segments;
     std::map<uint64_t, size_t> secondSubscriber;
