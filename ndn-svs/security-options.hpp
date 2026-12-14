@@ -51,12 +51,16 @@ public:
    * @brief Asynchronously validate @p interest
    *
    * @note @p successCb and @p failureCb must not be nullptr
+   *
+   * The default implementation rejects Interests, like Data.
    */
   virtual void validate(const Interest& interest,
                         const ndn::security::InterestValidationSuccessCallback& successCb,
                         const ndn::security::InterestValidationFailureCallback& failureCb)
   {
-    successCb(interest);
+    failureCb(interest,
+              security::ValidationError(security::ValidationError::POLICY_ERROR,
+                                        "Interest validator is not configured"));
   }
 };
 

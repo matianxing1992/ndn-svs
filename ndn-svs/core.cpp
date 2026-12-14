@@ -167,6 +167,9 @@ suppressionCurve(int constFactor, int value)
   // Increasing the curve factor makes the curve steeper =>
   // better for more nodes, but worse for fewer nodes.
 
+  if (constFactor <= 0)
+    return 0;
+
   float c = constFactor;
   float v = value;
   float f = 10.0; // curve factor
@@ -278,8 +281,8 @@ SVSyncCore::validateV2SyncInterest(const Interest& interest, uint64_t incomingFa
       ++m_signaturePolicyRejects;
     }
   }
-  else if (!m_securityOptions.validator ||
-           signer.getSignerType() == security::SigningInfo::SIGNER_TYPE_NULL) {
+  else if (!m_securityOptions.validator) {
+    // No validator configured: keep the historical unvalidated mode, like V3.
     onSyncInterestValidated({interest, incomingFace, std::move(ticket)});
   }
   else {

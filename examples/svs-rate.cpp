@@ -83,7 +83,12 @@ const char* const USAGE =
   "  --payload BYTES      publication payload bytes (default 256, minimum 32)\n"
   "  --suppress-ms MS     Sync suppression period (default 0)\n"
   "  --batch-ms MS        Sync interest batching window (default 0)\n"
-  "  --help, -h           print this usage\n";
+  "  --help, -h           print this usage\n"
+  "\n"
+  "Environment overrides:\n"
+  "  SVS_BENCH_FETCH_WINDOW N    publication fetch window in [1,65535] (SDK default)\n"
+  "  SVS_BENCH_MAPPING_BUDGET N  MappingData budget in [1,8192] (default 4096)\n"
+  "  SVS_BENCH_RT_PACER 0|1      run the producer pacer at real-time priority\n";
 
 uint64_t
 nowNs()

@@ -32,7 +32,6 @@ enum : uint32_t
   SeqNoEntry = 210,
   BootstrapTime = 212,
   SeqNo = 214,
-  RepairData = 216,
   InlinePublication = 0xFC,
 };
 

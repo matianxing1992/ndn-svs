@@ -141,9 +141,9 @@ public:
 
   struct SyncRejectionStats
   {
-    uint64_t malformedEnvelope;
-    uint64_t signaturePolicy;
-    uint64_t vectorDecode;
+    uint64_t malformedEnvelope = 0;
+    uint64_t signaturePolicy = 0;
+    uint64_t vectorDecode = 0;
   };
 
   /** @brief Count dropped malformed, rejected, and undecodable Sync Interests. */

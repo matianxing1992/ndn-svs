@@ -49,7 +49,8 @@ MappingList::MappingList(const Block& block, SvsProtocolVersion version)
       it->parse();
 
       const auto& elements = it->elements();
-      const auto seqType = m_version == SvsProtocolVersion::V2 ? tlv::SeqNo : tlv::MappingSeqNo;
+      // V2 and V3 both use TLV 204 for the MappingData sequence number.
+      const auto seqType = tlv::MappingSeqNo;
       const bool hasValidEntry = elements.size() >= 2 &&
                                  elements.at(0).type() == seqType &&
                                  elements.at(1).type() == ndn::tlv::Name;
@@ -90,7 +91,7 @@ MappingList::encode() const
     entryLength += ndn::encoding::prependBlock(enc, mapping.first.wireEncode());
 
     // SeqNo
-    const auto seqType = m_version == SvsProtocolVersion::V2 ? tlv::SeqNo : tlv::MappingSeqNo;
+    const auto seqType = tlv::MappingSeqNo;
     entryLength += ndn::encoding::prependNonNegativeIntegerBlock(enc, seqType, seq);
 
     totalLength += enc.prependVarNumber(entryLength);

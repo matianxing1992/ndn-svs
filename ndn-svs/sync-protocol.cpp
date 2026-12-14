@@ -1,4 +1,18 @@
 /* -*- Mode: C++; c-file-style: "gnu"; indent-tabs-mode:nil -*- */
+/*
+ * Copyright (c) 2012-2025 University of California, Los Angeles
+ *
+ * This file is part of ndn-svs, synchronization library for distributed realtime
+ * applications for NDN.
+ *
+ * ndn-svs library is free software: you can redistribute it and/or modify it under the
+ * terms of the GNU Lesser General Public License as published by the Free Software
+ * Foundation, in version 2.1 of the License.
+ *
+ * ndn-svs library is distributed in the hope that it will be useful, but WITHOUT ANY
+ * WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+ * PARTICULAR PURPOSE. See the GNU Lesser General Public License for more details.
+ */
 #include "sync-protocol.hpp"
 #include "tlv.hpp"
 
@@ -69,7 +83,7 @@ SyncProtocolCodec::encode(const Name& groupPrefix,
   }
   std::set<uint32_t> knownExtensionTypes;
   for (const auto& extension : extensions) {
-    if ((extension.type() == tlv::MappingData || extension.type() == tlv::RepairData) &&
+    if (extension.type() == tlv::MappingData &&
         !knownExtensionTypes.insert(extension.type()).second) {
       NDN_THROW(Error("duplicate known SVS extension"));
     }
@@ -158,7 +172,7 @@ SyncProtocolCodec::decode(const Interest& interest,
       if (it->type() == tlv::StateVector || it->type() == ndn::tlv::Data) {
         NDN_THROW(Error("duplicate SVS core envelope"));
       }
-      if ((it->type() == tlv::MappingData || it->type() == tlv::RepairData) &&
+      if (it->type() == tlv::MappingData &&
           !knownExtensionTypes.insert(it->type()).second) {
         NDN_THROW(Error("duplicate known SVS extension"));
       }
@@ -188,7 +202,7 @@ SyncProtocolCodec::decode(const Interest& interest,
     if (first->type() == tlv::StateVector || first->type() == ndn::tlv::Data) {
       NDN_THROW(Error("duplicate SVS core envelope"));
     }
-    if ((first->type() == tlv::MappingData || first->type() == tlv::RepairData) &&
+    if (first->type() == tlv::MappingData &&
         !knownExtensionTypes.insert(first->type()).second) {
       NDN_THROW(Error("duplicate known SVS extension"));
     }

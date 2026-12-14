@@ -742,9 +742,21 @@ SVSPubSub::unsubscribe(uint32_t handle)
     };
     remove(m_producerSubscriptions);
     remove(m_prefixSubscriptions);
+    size_t erasedQueries = 0;
+    for (const auto& update : m_updates) {
+      if (update.catchUpSubscriber != 0 && update.catchUpSubscriber == handle) {
+        for (const auto& range : update.ranges) {
+          if (range.pendingMappings > 0)
+            ++erasedQueries;
+        }
+      }
+    }
     m_updates.erase(std::remove_if(m_updates.begin(), m_updates.end(), [handle] (const auto& update) {
       return update.catchUpSubscriber != 0 && update.catchUpSubscriber == handle;
     }), m_updates.end());
+    // A mapping query whose pending update was cancelled will never reach its completion
+    // callback, so release its slot here or mapping queries would eventually stall.
+    m_mappingQueries -= std::min(m_mappingQueries, erasedQueries);
     if (hadSubscriptions && m_producerSubscriptions.empty() && m_prefixSubscriptions.empty()) {
       m_mappingProvider.m_fetcher.cancel(m_subscriptionScope);
       m_svsync.m_fetcher.cancel(m_subscriptionScope);
@@ -912,6 +924,7 @@ SVSPubSub::processNext(PendingUpdate& update, size_t index)
       fetch.matchedTopic = std::move(matchedTopic);
       fetch.catchUpOnly = isCatchUp;
       const SVSPubSubOptions defaults;
+      // Callers that only set the legacy dataRetries option keep its old semantics.
       const bool legacyRetries = m_opts.dataRetries != defaults.dataRetries &&
         m_opts.publicationFetchRetries == defaults.publicationFetchRetries &&
         m_opts.publicationFetchInnerRetries == defaults.publicationFetchInnerRetries;

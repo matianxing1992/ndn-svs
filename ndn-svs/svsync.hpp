@@ -87,9 +87,11 @@ public:
   getDataName(const NodeID& nid, const BootstrapTime& bootstrapTime, const SeqNo& seqNo) override
   {
     auto name = Name(nid).append(m_syncPrefix);
-    if (getCore().getProtocolOptions().version == SvsProtocolVersion::V3) {
-      name.append(name::Component::fromNumber(bootstrapTime, ndn::tlv::TimestampNameComponent));
+    if (getCore().getProtocolOptions().version == SvsProtocolVersion::V2) {
+      // Legacy V2 encodes the sequence number as a generic component.
+      return name.appendNumber(seqNo);
     }
+    name.append(name::Component::fromNumber(bootstrapTime, ndn::tlv::TimestampNameComponent));
     return name.appendSequenceNumber(seqNo);
   }
 };

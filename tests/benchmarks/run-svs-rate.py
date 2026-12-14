@@ -307,6 +307,30 @@ rule { id sync-interest for interest
                 and callbacks_by_seq[seq][0]['phase'] == 'measured'
                 for seq in admitted_ids
             )
+            for identity in sorted(set(admitted).intersection(unique)):
+                callback_rows = callbacks_by_seq.get(identity, [])
+                if (len(callback_rows) != 1
+                        or sync_int(callback_rows[0], 'library_seq')
+                            != sync_int(unique[identity], 'library_seq')):
+                    raise RuntimeError('receiver library sequence disagrees with sender callback at '
+                                       'rate ' + str(rate) + ' seq ' + str(identity))
+
+            receipt_failure_fields = (
+                'duplicate_total', 'invalid_total', 'over_deadline_measured',
+                'callback_failures_measured', 'publication_timeouts_measured',
+                'unresolved_measured', 'library_publication_failures',
+                'library_publication_cancelled', 'library_publication_outstanding',
+                'sync_rows_rejected',
+            )
+            receipt_failures = [
+                (actor, field)
+                for actor in ('a', 'b')
+                for field in receipt_failure_fields
+                if receipt[actor].get(field, 0) != 0
+            ]
+            if receipt_failures:
+                raise RuntimeError('receipt reports nonzero failure counters at rate '
+                                   + str(rate) + ': ' + str(receipt_failures))
 
             sync_rows = [row for row in receiver if row['event'] == 'sync']
             sync_by_library = {}

@@ -1052,6 +1052,18 @@ BOOST_AUTO_TEST_CASE(PublicationNameIncludesSessionAndTypedSequence)
   BOOST_CHECK(name != sync.getDataName("/node", 1700000001, 7));
 }
 
+BOOST_AUTO_TEST_CASE(DefaultBaseValidatorRejectsInterests)
+{
+  BaseValidator validator;
+  bool accepted = false;
+  bool rejected = false;
+  validator.validate(Interest(Name("/untrusted")),
+                     [&] (const Interest&) { accepted = true; },
+                     [&] (const Interest&, const security::ValidationError&) { rejected = true; });
+  BOOST_CHECK(!accepted);
+  BOOST_CHECK(rejected);
+}
+
 BOOST_AUTO_TEST_CASE(MappingDataUsesV3WireFormat)
 {
   MappingList list("/node");
@@ -1070,6 +1082,30 @@ BOOST_AUTO_TEST_CASE(MappingDataUsesV3WireFormat)
   BOOST_CHECK_EQUAL(entry.elements().at(1).type(), ndn::tlv::Name);
 
   MappingList decoded(encoded);
+  BOOST_REQUIRE_EQUAL(decoded.pairs.size(), 1);
+  BOOST_CHECK_EQUAL(decoded.pairs.front().first, 7);
+  BOOST_CHECK_EQUAL(decoded.pairs.front().second.first, "/app/data");
+}
+
+BOOST_AUTO_TEST_CASE(MappingDataUsesV2WireFormat)
+{
+  MappingList list("/node", ndn::svs::SvsProtocolVersion::V2);
+  list.pairs.push_back({7, {"/app/data", {}}});
+
+  auto encoded = list.encode();
+  encoded.parse();
+  BOOST_REQUIRE_EQUAL(encoded.type(), ndn::svs::tlv::MappingData);
+  BOOST_REQUIRE_EQUAL(encoded.elements_size(), 2);
+  auto entry = encoded.elements().at(1);
+  entry.parse();
+  BOOST_REQUIRE_EQUAL(entry.type(), ndn::svs::tlv::MappingEntry);
+  BOOST_REQUIRE_EQUAL(entry.elements_size(), 2);
+  // Legacy V2 uses TLV 204 for the sequence number, not the V3 SeqNo type 214.
+  BOOST_CHECK_EQUAL(entry.elements().at(0).type(), ndn::svs::tlv::SeqNoV2);
+  BOOST_CHECK_EQUAL(ndn::encoding::readNonNegativeInteger(entry.elements().at(0)), 7);
+  BOOST_CHECK_EQUAL(entry.elements().at(1).type(), ndn::tlv::Name);
+
+  MappingList decoded(encoded, ndn::svs::SvsProtocolVersion::V2);
   BOOST_REQUIRE_EQUAL(decoded.pairs.size(), 1);
   BOOST_CHECK_EQUAL(decoded.pairs.front().first, 7);
   BOOST_CHECK_EQUAL(decoded.pairs.front().second.first, "/app/data");
