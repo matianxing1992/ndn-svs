@@ -168,8 +168,12 @@ suppressionCurve(int constFactor, int value)
   // Increasing the curve factor makes the curve steeper =>
   // better for more nodes, but worse for fewer nodes.
 
-  if (constFactor <= 0)
-    return 0;
+  if (constFactor <= 0) {
+    // A zero suppression window leaves no suppression timer to arm. Use the
+    // normal randomized retransmission interval, as retxSyncInterest() does
+    // when no suppression delay is supplied, instead of retrying immediately.
+    return -1;
+  }
 
   float c = constFactor;
   float v = value;
